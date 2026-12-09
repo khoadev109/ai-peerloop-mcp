@@ -7,6 +7,7 @@ import functools
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -30,7 +31,7 @@ from peerloop_mcp import env as _env
 
 _env.load()  # a `.env` file of the project fills in what the environment leaves unset (before anything reads it)
 
-from peerloop_mcp import http_pool, platforms, security  # noqa: E402
+from peerloop_mcp import activity, http_pool, platforms, security  # noqa: E402
 from peerloop_mcp.auth_store import AuthStore  # noqa: E402
 from peerloop_mcp.bitbucket_api import BitbucketAPIError, BitbucketClient  # noqa: E402
 from peerloop_mcp.diff_cache import DiffCache  # noqa: E402
@@ -122,12 +123,16 @@ async def _refresh_github_token(subject: str, connection: dict) -> str:
     refresh_token = connection["refresh_token"]
     if not refresh_token:
         await asyncio.to_thread(STORE.delete_github_connection, subject)
+        activity.emit("platform_refresh", logging.WARNING, platform=platform, user=activity.who(subject),
+                      outcome="no_refresh_token_connection_removed")
         raise _api_error(subject, f"{name} authorization expired. Reconnect {name} in your coding tool.")
     url, data, auth = platforms.token_request(platform, {"grant_type": "refresh_token", "refresh_token": refresh_token})
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, verify=platforms.SSL_CONTEXT) as client:
             response = await client.post(url, headers={"Accept": "application/json"}, data=data, auth=auth)
     except httpx.HTTPError as exc:
+        activity.emit("platform_refresh", logging.WARNING, platform=platform, user=activity.who(subject),
+                      outcome="unreachable", error=type(exc).__name__)
         raise _api_error(subject, f"Could not reach {name} to refresh the authorization. Try again in a moment.") from exc
     try:
         token_data = response.json()
@@ -137,8 +142,13 @@ async def _refresh_github_token(subject: str, connection: dict) -> str:
         token_data = {}
     if token_data.get("error") in _DEAD_REFRESH_ERRORS:
         await asyncio.to_thread(STORE.delete_github_connection, subject)
+        activity.emit("platform_refresh", logging.WARNING, platform=platform, user=activity.who(subject),
+                      outcome="dead_connection_removed", platform_error=token_data.get("error"))
         raise _api_error(subject, f"{name} authorization expired. Reconnect {name} in your coding tool.")
     if not response.is_success or token_data.get("error") or not token_data.get("access_token"):
+        activity.emit("platform_refresh", logging.WARNING, platform=platform, user=activity.who(subject),
+                      outcome="refused_temporary", http=response.status_code,
+                      platform_error=token_data.get("error") if isinstance(token_data.get("error"), str) else None)
         raise _api_error(
             subject,
             f"{name} did not refresh the authorization (temporary, or a problem with the service setup). Try again in a moment.",
@@ -149,6 +159,7 @@ async def _refresh_github_token(subject: str, connection: dict) -> str:
         subject, connection["login"], token_data["access_token"],
         token_data.get("refresh_token", refresh_token), new_expires, int(time.time()),
     )
+    activity.emit("platform_refresh", platform=platform, user=activity.who(subject), outcome="ok")
     return token_data["access_token"]
 
 
@@ -206,11 +217,30 @@ def _tool(fn):
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
+        started = time.perf_counter()
+        token = get_access_token()
+        subject = token.subject if token is not None else None
+        fields = {"tool": fn.__name__, "platform": platforms.platform_of(subject) if subject else None,
+                  "user": activity.who(subject), "client": token.client_id if token is not None else None}
+
+        def done(outcome: str, level: int = logging.INFO, **more: object) -> None:
+            activity.emit("tool", level, **fields, outcome=outcome, ms=int((time.perf_counter() - started) * 1000), **more)
+
         try:
             _check_names(kwargs)
-            return await fn(*args, **kwargs)
+            result = await fn(*args, **kwargs)
+        except ToolError as exc:  # an input problem (_require / _check_names): the caller's mistake
+            done("input_error", reason=str(exc))
+            raise
         except GitHubAPIError as exc:  # GitLabAPIError and BitbucketAPIError are subclasses
+            done("platform_error", logging.WARNING, reason=str(exc))  # the message is written to be shown to the caller
             raise ToolError(f"{exc.label} error: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - a bug of the service: keep the traceback, then let the SDK answer
+            done("exception", logging.ERROR, error=type(exc).__name__)
+            logging.getLogger(f"{activity.LOGGER_NAME}.events").error("unexpected error in tool %s", fn.__name__, exc_info=True)
+            raise
+        done("ok", size=len(result) if isinstance(result, str) else None)
+        return result
 
     return mcp.tool()(wrapper)
 
@@ -282,6 +312,7 @@ async def disconnect() -> str:
     subject = _subject()
     await asyncio.to_thread(STORE.delete_github_connection, subject)
     DIFF_CACHE.drop_subject(subject)
+    activity.emit("disconnect", platform=platforms.platform_of(subject), user=activity.who(subject))
     return "Your access was removed from Peerloop storage. Reconnect Peerloop MCP to authorize again."
 
 
@@ -291,6 +322,7 @@ async def disconnect_github() -> str:
     subject = _subject()
     await asyncio.to_thread(STORE.delete_github_connection, subject)
     DIFF_CACHE.drop_subject(subject)
+    activity.emit("disconnect", platform=platforms.platform_of(subject), user=activity.who(subject))
     return "Your access was removed from Peerloop storage. Reconnect Peerloop MCP to authorize again."
 
 
@@ -479,8 +511,12 @@ def _refused(state: str, error: str):
     now = int(time.time())
     pending = STORE.pop_pending(state, now)
     if not pending:
+        activity.emit("signin_callback", logging.WARNING, outcome="expired_or_unknown_state", step="refused")
         return _text("OAuth request expired or invalid. Start connecting again from your coding tool.", 400)
     refusals = int(pending.get("refusals", 0)) + 1
+    activity.emit("signin_callback", logging.WARNING, platform=pending.get("platform"), client=pending.get("client_id"),
+                  outcome="refused_by_platform" if refusals < MAX_REFUSALS else "refused_give_up",
+                  refusals=refusals, platform_error=error if error in {"access_denied", "server_error"} else "other")
     if refusals >= MAX_REFUSALS:
         response = RedirectResponse(OAUTH.complete_github_authorization_error(pending, error))
         response.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
@@ -495,8 +531,10 @@ async def _callback(request: Request, platform: str):
     name = platforms.label(platform)
     state = request.query_params.get("state", "")
     if not state or not STORE.get_pending(state, int(time.time())):
+        activity.emit("signin_callback", logging.WARNING, platform=platform, outcome="expired_or_unknown_state")
         return _text("OAuth request expired or invalid. Start connecting again from your coding tool.", 400)
     if not _flow_started_here(request, state):
+        activity.emit("signin_callback", logging.WARNING, platform=platform, outcome="other_browser")
         return _text("This sign-in was not started in this browser. Reconnect Peerloop MCP in your coding tool.", 400)
     error = request.query_params.get("error")
     code = request.query_params.get("code")
@@ -504,6 +542,7 @@ async def _callback(request: Request, platform: str):
         return _refused(state, error or "access_denied")
     pending = STORE.pop_pending(state, int(time.time()))
     if not pending:
+        activity.emit("signin_callback", logging.WARNING, platform=platform, outcome="expired_or_unknown_state")
         return _text("OAuth request expired or invalid. Start connecting again from your coding tool.", 400)
 
     callback_url = f"{PUBLIC_URL}/oauth/{platform}/callback"
@@ -517,11 +556,19 @@ async def _callback(request: Request, platform: str):
             # Signed in, but the App is installed nowhere this user can reach: send them to the install page now, once.
             # GitHub returns to the Setup URL (github_installed), which signs in again and lands here with the flag set.
             STORE.put_pending(state, {**pending, "install_offered": True}, int(time.time()) + 600)
+            activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
+                          outcome="sent_to_app_install")
             return RedirectResponse(OAUTH.github_install_url(state))
         response = RedirectResponse(OAUTH.complete_github_authorization(pending, subject))
         response.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
+        activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
+                      outcome="ok")
         return response
-    except (httpx.HTTPError, RuntimeError, KeyError, ValueError):
+    except (httpx.HTTPError, RuntimeError, KeyError, ValueError) as exc:
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        activity.emit("signin_callback", logging.ERROR, platform=platform, client=pending.get("client_id"),
+                      outcome="exchange_failed", error=type(exc).__name__, http=status,
+                      reason=str(exc) if isinstance(exc, RuntimeError) else None)  # our own messages, never a platform body
         return _text(f"Could not finish {name} sign-in. Check Peerloop's {name} setup and try again.", 502)
 
 
@@ -655,10 +702,13 @@ async def consent(request: Request):
     state = request.query_params.get("state", "")
     pending = STORE.get_pending(state, int(time.time())) if state else None
     if not pending:
+        activity.emit("consent_page", logging.WARNING, platform=page, outcome="expired_or_unknown_state")
         return _text(EXPIRED, 400)
     elsewhere = _consent_redirect(pending, state, page)
     if elsewhere:
         return RedirectResponse(elsewhere, status_code=303)
+    activity.emit("consent_page", platform=page, client=pending.get("client_id"), client_name=pending.get("client_name"),
+                  outcome="shown", notice="refused" if request.query_params.get("notice") == "refused" else None)
     csrf = security.new_token()
     refused = request.query_params.get("notice") == "refused"  # a fixed word, never echoed
     response = HTMLResponse(_consent_page(pending, state, csrf, None if page == "choose" else page, refused), headers=PAGE_HEADERS)
@@ -673,20 +723,26 @@ async def consent_submit(request: Request):
         return _text("Not found.", 404)
     origin = request.headers.get("origin")
     if origin and origin.rstrip("/") != PUBLIC_ORIGIN:
+        activity.emit("consent_submit", logging.WARNING, platform=page, outcome="wrong_origin")
         return _text("This request came from another site and was refused.", 403)
     form = await request.form()
     state, csrf, action = str(form.get("state", "")), str(form.get("csrf", "")), str(form.get("action", ""))
     if not security.same(csrf, request.cookies.get(CSRF_COOKIE, "")):
+        activity.emit("consent_submit", logging.WARNING, platform=page, outcome="csrf_mismatch_or_cookie_missing")
         return _text("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
     pending = STORE.get_pending(state, int(time.time())) if state else None
     if not pending:
+        activity.emit("consent_submit", logging.WARNING, platform=page, outcome="expired_or_unknown_state")
         return _text(EXPIRED, 400)
     if _consent_redirect(pending, state, page):
+        activity.emit("consent_submit", logging.WARNING, platform=page, client=pending.get("client_id"), outcome="wrong_platform_page")
         return _text("This page is for another code host than the one this connection was made for.", 400)
     allowed = {"deny"} | {"choose": {"install", "start", "switch", "start_gitlab", "switch_gitlab", "start_bitbucket"},
                           platforms.GITHUB: {"install", "start", "switch"},
                           platforms.GITLAB: {"start_gitlab", "switch_gitlab"},
                           platforms.BITBUCKET: {"start_bitbucket"}}[page]
+    activity.emit("consent_submit", platform=page, client=pending.get("client_id"), action=action,
+                  outcome="allowed" if action in allowed else "unknown_action")
     if action not in allowed:
         return _text("Unknown choice, or that platform is not set up on this service.", 400)
     if action == "deny":
@@ -720,9 +776,13 @@ async def github_installed(request: Request):
         return _text("The Peerloop GitHub App is installed. You can close this tab and tell your coding tool to "
                      "continue: it checks the connection again.", 200)
     if not pending or not installation_id.isdigit() or setup_action not in {"install", "update"}:
+        activity.emit("github_installed", logging.WARNING, outcome="incomplete", pending=bool(pending),
+                      setup_action=setup_action if setup_action in {"install", "update"} else "other")
         return _text("GitHub did not complete the Peerloop App installation. Return to the coding tool and try again.", 400)
     if not _flow_started_here(request, state):
+        activity.emit("github_installed", logging.WARNING, client=pending.get("client_id"), outcome="other_browser")
         return _text("This sign-in was not started in this browser. Reconnect Peerloop MCP in your coding tool.", 400)
+    activity.emit("github_installed", client=pending.get("client_id"), outcome="ok", setup_action=setup_action)
     return RedirectResponse(OAUTH.github_authorize_url(state))
 
 
@@ -750,15 +810,18 @@ async def github_webhook(request: Request):
     stored token and the MCP tokens of that user are deleted. Every call is checked with the webhook secret first."""
     secret = os.getenv("GITHUB_WEBHOOK_SECRET", "").strip()
     if not secret or secret == "replace_me":
+        activity.emit("webhook", logging.WARNING, outcome="not_configured")
         return _text("The GitHub webhook is not set up on this service (GITHUB_WEBHOOK_SECRET).", 503)
     body = await request.body()
     if len(body) > 1024 * 1024:
         return _text("The request body is too large.", 413)
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     if not security.same(request.headers.get("x-hub-signature-256", ""), expected):
+        activity.emit("webhook", logging.WARNING, outcome="bad_signature")
         return _text("The signature does not match.", 401)
     event = request.headers.get("x-github-event", "")
     if event == "ping":
+        activity.emit("webhook", webhook_event="ping", outcome="ok")
         return _text("pong", 200)
     try:
         payload = json.loads(body)
@@ -770,8 +833,11 @@ async def github_webhook(request: Request):
         if isinstance(user_id, int) and user_id > 0:
             removed = await asyncio.to_thread(STORE.delete_subject, str(user_id))  # a GitHub subject is the plain numeric user id
             DIFF_CACHE.drop_subject(str(user_id))
+            activity.emit("webhook", webhook_event=event, user=activity.who(str(user_id)), outcome="revoked",
+                          connections=removed["connections"], tokens=removed["tokens"])
             return _text(f"Removed {removed['connections']} connection and {removed['tokens']} token(s).", 200)
         return _text("The event names no user.", 400)
+    activity.emit("webhook", webhook_event=event if event.replace("_", "").isalnum() else "other", outcome="ignored")
     return _text("Event ignored.", 202)  # installation events and the rest need no action here
 
 
@@ -809,6 +875,8 @@ def main() -> None:
     if host not in {"127.0.0.1", "localhost", "::1"} and not PUBLIC_URL.startswith("https://"):
         raise RuntimeError("Non-local deployments must set PEERLOOP_PUBLIC_URL to an HTTPS origin.")
     security.quiet_client_logs()
+    activity.setup()
+    activity.emit("start", host=host, port=port, public_url=PUBLIC_URL, platforms=",".join(platforms.enabled()))
     uvicorn.run(
         build_app(), host=host, port=port, log_config=security.uvicorn_log_config(),
         # Behind a reverse proxy the client address (the key of the rate limits) is in X-Forwarded-For: name the proxy.

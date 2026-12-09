@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 import time
@@ -22,7 +23,7 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-from peerloop_mcp import env, platforms
+from peerloop_mcp import activity, env, platforms
 from peerloop_mcp.auth_store import AuthStore
 from peerloop_mcp.security import redirect_uri_problem
 
@@ -38,23 +39,30 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         data = await asyncio.to_thread(self.store.get_json, "oauth_clients", "client_id", client_id, "client_json")
         if not data:
+            # "Client ID not found" in a coding tool: it kept a client id this service does not know (a new database).
+            activity.emit("oauth_client", logging.WARNING, client=client_id, outcome="unknown_client")
             return None
         client = OAuthClientInformationFull.model_validate(data)
         # A client registered before the allowlist existed is treated as unknown: its address could be anywhere.
         if any(redirect_uri_problem(str(uri)) for uri in client.redirect_uris or []):
+            activity.emit("oauth_client", logging.WARNING, client=client_id, outcome="stored_redirect_not_allowed")
             return None
         return client
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        name = " ".join((client_info.client_name or "").split())[:80]
         if not client_info.redirect_uris:
+            activity.emit("oauth_register", logging.WARNING, client_name=name, outcome="no_redirect_uris")
             raise RegistrationError(error="invalid_redirect_uri", error_description="redirect_uris is required.")
         for uri in client_info.redirect_uris:
             problem = redirect_uri_problem(str(uri))
             if problem:
+                activity.emit("oauth_register", logging.WARNING, client_name=name, outcome="redirect_not_allowed", reason=problem)
                 raise RegistrationError(
                     error="invalid_redirect_uri", error_description=f"Redirect address {problem}."
                 )
         if await asyncio.to_thread(self.store.count_rows, "oauth_clients") >= self.max_clients:
+            activity.emit("oauth_register", logging.ERROR, client_name=name, outcome="too_many_clients")
             raise RegistrationError(
                 error="invalid_client_metadata", error_description="Too many registered clients. Try again later."
             )
@@ -62,11 +70,13 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
             self.store.put_json, "oauth_clients", "client_id", str(client_info.client_id),
             client_info.model_dump(mode="json"), "client_json",
         )
+        activity.emit("oauth_register", client=str(client_info.client_id), client_name=name, outcome="ok")
 
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
         if not platforms.enabled():
+            activity.emit("oauth_authorize", logging.ERROR, client=str(client.client_id), outcome="no_platform_configured")
             raise RuntimeError(
                 "No code host is set up: fill in the GitHub App (GITHUB_APP_SLUG, GITHUB_APP_CLIENT_ID, "
                 "GITHUB_APP_CLIENT_SECRET), GitLab (GITLAB_CLIENT_ID, GITLAB_CLIENT_SECRET) or Bitbucket "
@@ -89,6 +99,8 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
         if hint:
             payload["platform"] = hint  # the entry was made for this platform: it gets its own consent page
         await asyncio.to_thread(self.store.put_pending, state, payload, int(time.time()) + 600)
+        activity.emit("oauth_authorize", client=str(client.client_id), client_name=payload["client_name"],
+                      platform=hint or "choose", outcome="started")
         return f"{self.public_url}/oauth/{hint or 'choose'}/consent?state={state}"
 
     @staticmethod
@@ -136,6 +148,8 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
         data = await asyncio.to_thread(
             self.store.get_json, "oauth_codes", "code_hash", self.store.hash(authorization_code), "code_json")
         if not data or data["client_id"] != str(client.client_id) or data["expires_at"] < time.time():
+            reason = "unknown_or_used" if not data else ("other_client" if data["client_id"] != str(client.client_id) else "expired")
+            activity.emit("oauth_token", logging.WARNING, grant="authorization_code", client=str(client.client_id), outcome=reason)
             return None
         return AuthorizationCode.model_validate(data)
 
@@ -146,52 +160,72 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
             self.store.pop_json, "oauth_codes", "code_hash", self.store.hash(authorization_code.code), "code_json"
         )
         if not data:
+            activity.emit("oauth_token", logging.WARNING, grant="authorization_code", client=str(client.client_id), outcome="already_used")
             raise TokenError(error="invalid_grant", error_description="Authorization code was already used.")
         consumed = AuthorizationCode.model_validate(data)
         if consumed.client_id != str(client.client_id) or not consumed.subject:
+            activity.emit("oauth_token", logging.WARNING, grant="authorization_code", client=str(client.client_id), outcome="invalid")
             raise TokenError(error="invalid_grant", error_description="Authorization code is invalid.")
-        return await asyncio.to_thread(
+        tokens = await asyncio.to_thread(
             self._issue_tokens, client_id=str(client.client_id), subject=consumed.subject,
             scopes=consumed.scopes, resource=consumed.resource or f"{self.public_url}/mcp",
         )
+        activity.emit("oauth_token", grant="authorization_code", client=str(client.client_id),
+                      platform=platforms.platform_of(consumed.subject), user=activity.who(consumed.subject), outcome="issued")
+        return tokens
 
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
         found = await asyncio.to_thread(self.store.get_oauth_token, refresh_token)
         if not found:
+            activity.emit("oauth_token", logging.WARNING, grant="refresh_token", client=str(client.client_id), outcome="unknown_or_used")
             return None
         _, data, _, kind = found
         if kind != "refresh" or data["client_id"] != str(client.client_id):
+            activity.emit("oauth_token", logging.WARNING, grant="refresh_token", client=str(client.client_id),
+                          outcome="not_a_refresh_token" if kind != "refresh" else "other_client")
             return None
         if data.get("expires_at") and data["expires_at"] < time.time():
             await asyncio.to_thread(self.store.remove_token, refresh_token)
+            activity.emit("oauth_token", logging.WARNING, grant="refresh_token", client=str(client.client_id),
+                          user=activity.who(data.get("subject")), outcome="expired")
             return None
         return RefreshToken.model_validate(data)
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
+        who = activity.who(refresh_token.subject)
         if refresh_token.client_id != str(client.client_id) or not refresh_token.subject:
+            activity.emit("oauth_token", logging.WARNING, grant="refresh_token", client=str(client.client_id), user=who, outcome="invalid")
             raise TokenError(error="invalid_grant", error_description="Refresh token is invalid.")
         if not await asyncio.to_thread(self.store.get_github_connection, refresh_token.subject):
+            activity.emit("oauth_token", logging.WARNING, grant="refresh_token", client=str(client.client_id), user=who,
+                          platform=platforms.platform_of(refresh_token.subject), outcome="platform_connection_gone")
             raise TokenError(error="invalid_grant", error_description="GitHub connection is no longer available.")
         found = await asyncio.to_thread(self.store.pop_oauth_token, refresh_token.token)
         if not found:
+            activity.emit("oauth_token", logging.WARNING, grant="refresh_token", client=str(client.client_id), user=who, outcome="already_used")
             raise TokenError(error="invalid_grant", error_description="Refresh token was already used.")
         await asyncio.to_thread(self.store.revoke_family, found[2])
-        return await asyncio.to_thread(
+        tokens = await asyncio.to_thread(
             self._issue_tokens, client_id=str(client.client_id), subject=refresh_token.subject,
             scopes=scopes or refresh_token.scopes,
             resource=refresh_token.resource or f"{self.public_url}/mcp",
         )
+        activity.emit("oauth_token", grant="refresh_token", client=str(client.client_id), user=who, outcome="issued")
+        return tokens
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         found = await asyncio.to_thread(self.store.get_oauth_token, token)
         if not found:
+            activity.emit("access_token", logging.WARNING, outcome="unknown")  # a 401 the tool sees: revoked, wiped or never issued
             return None
         _, data, _, kind = found
         if kind != "access" or data.get("expires_at", 0) < time.time():
+            activity.emit("access_token", logging.WARNING, client=data.get("client_id"), user=activity.who(data.get("subject")),
+                          outcome="not_an_access_token" if kind != "access" else "expired")
             return None
         return AccessToken.model_validate(data)
 
@@ -199,6 +233,7 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
         found = await asyncio.to_thread(self.store.get_oauth_token, token.token)
         if found:
             await asyncio.to_thread(self.store.revoke_family, found[2])
+        activity.emit("oauth_revoke", client=token.client_id, user=activity.who(token.subject), outcome="revoked" if found else "unknown")
 
     def complete_github_authorization(
         self, pending: dict[str, Any], github_subject: str
