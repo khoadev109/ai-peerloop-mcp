@@ -230,10 +230,10 @@ class ConsentFlowTests(unittest.TestCase):
             return github_user
 
         async def installed(_token):
-            return True
+            return [{"account": "khoa", "repository_selection": "all", "repositories": []}]
 
         with mock.patch.object(server, "exchange_github_code", fake_exchange), \
-                mock.patch.object(server, "_has_installation", installed):
+                mock.patch.object(server, "_installations_overview", installed):
             back = self.http.get("/oauth/github/callback", params={"state": state, "code": "gh-code"}, follow_redirects=False)
         self.assertEqual(back.status_code, 307)
         target = urlsplit(back.headers["location"])
@@ -277,10 +277,10 @@ class ConsentFlowTests(unittest.TestCase):
 
         async def nowhere(_token):
             calls["n"] += 1
-            return False
+            return []
 
         with mock.patch.object(server, "exchange_github_code", fake_exchange), \
-                mock.patch.object(server, "_has_installation", nowhere):
+                mock.patch.object(server, "_installations_overview", nowhere):
             first = self.http.get("/oauth/github/callback", params={"state": state, "code": "c1"}, follow_redirects=False)
             self.assertEqual(urlsplit(first.headers["location"]).path, "/apps/peerloop-test/installations/new")
             self.assertEqual(urlsplit(first.headers["location"]).netloc, "github.com")
@@ -295,6 +295,39 @@ class ConsentFlowTests(unittest.TestCase):
         self.assertEqual(calls["n"], 1, "the installation is checked once per connection")
         server.STORE.delete_github_connection("4343")
 
+    def test_installed_on_selected_repositories_only_shows_them_with_a_manage_link_then_continues(self):
+        state, csrf, _ = self.open_consent()
+        self.assertEqual(self.post(state, csrf, "start").status_code, 303)
+        github_user = ("4444", "partial", "gho_p", "ghr_p", int(time.time()) + 3600)
+
+        async def fake_exchange(code, callback_url):
+            return github_user
+
+        async def partial(_token):
+            return [{"account": "khoadev109", "repository_selection": "selected", "repositories": ["khoadev109/real-estate-agent"],
+                     "truncated": False, "manage_url": "https://github.com/settings/installations/9"},
+                    {"account": "evil", "repository_selection": "selected", "repositories": ["<b>x</b>"],
+                     "manage_url": "javascript:alert(1)"}]
+
+        with mock.patch.object(server, "exchange_github_code", fake_exchange), \
+                mock.patch.object(server, "_installations_overview", partial):
+            page = self.http.get("/oauth/github/callback", params={"state": state, "code": "c"}, follow_redirects=False)
+        self.assertEqual(page.status_code, 200, "a page, not a redirect: the user sees what Peerloop can read")
+        self.assertIn("khoadev109/real-estate-agent", page.text)
+        self.assertIn('href="https://github.com/settings/installations/9"', page.text)
+        self.assertNotIn("javascript:", page.text, "only github.com addresses become links")
+        self.assertNotIn("<b>x</b>", page.text)
+        new_csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+        post = lambda **kw: self.http.post("/oauth/github/continue", data={"state": state, "csrf": new_csrf, "action": "continue"},
+                                           follow_redirects=False, **kw)
+        self.assertEqual(post(headers={"Origin": "http://evil.example"}).status_code, 403)
+        done = post()
+        self.assertEqual(done.status_code, 303)
+        self.assertEqual(done.headers["location"].split("?")[0], LOCAL)
+        self.assertIn("code=", done.headers["location"])
+        self.assertIn(post().status_code, {400, 403}, "the request is spent: the same page cannot be used twice")
+        server.STORE.delete_github_connection("4444")
+
     def test_an_install_started_on_github_directly_ends_on_a_friendly_page(self):
         done = self.http.get("/oauth/github/installed", params={"installation_id": "1", "setup_action": "install"}, follow_redirects=False)
         self.assertEqual(done.status_code, 200)
@@ -302,6 +335,14 @@ class ConsentFlowTests(unittest.TestCase):
         bad = self.http.get("/oauth/github/installed", params={"state": "bogus", "installation_id": "1", "setup_action": "install"})
         self.assertEqual(bad.status_code, 400, "a state we do not know is still refused")
         self.assertEqual(self.http.get("/oauth/github/installed", params={"installation_id": "x"}).status_code, 400)
+
+    def test_the_authorization_server_metadata_is_also_served_with_the_resource_path(self):
+        plain = self.http.get("/.well-known/oauth-authorization-server")
+        self.assertEqual(plain.status_code, 200)
+        for platform in ("github", "gitlab", "bitbucket"):
+            inserted = self.http.get(f"/.well-known/oauth-authorization-server/mcp/{platform}")
+            self.assertEqual(inserted.status_code, 200, platform)
+            self.assertEqual(inserted.json(), plain.json())
 
     def test_authorize_without_a_code_challenge_is_refused(self):
         self.start()

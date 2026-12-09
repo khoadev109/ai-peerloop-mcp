@@ -20,6 +20,7 @@ class GitHubAPIError(RuntimeError):
     with their own `label`, so the tool error names the platform that answered."""
 
     label = "GitHub"
+    status: int | None = None  # the HTTP status behind the message, when there is one
 
 
 def diff_sections(diff: str) -> list[str]:
@@ -72,7 +73,9 @@ class GitHubClient:
             403: "GitHub denied access or the API rate limit was reached. Check repository access.",
             404: "GitHub resource was not found or this GitHub account cannot access it.",
         }
-        raise GitHubAPIError(messages.get(response.status_code, f"GitHub API returned HTTP {response.status_code}."))
+        error = GitHubAPIError(messages.get(response.status_code, f"GitHub API returned HTTP {response.status_code}."))
+        error.status = response.status_code
+        raise error
 
     @staticmethod
     def _page_info(page: int, rows: int, per_page: int) -> dict[str, Any]:
@@ -216,6 +219,7 @@ class GitHubClient:
             {
                 "account": i["account"]["login"], "account_type": i["account"].get("type"),
                 "repository_selection": i.get("repository_selection"),
+                "manage_url": i.get("html_url"),  # where this installation's repositories are changed on GitHub
                 "repositories": [r["full_name"] for r in page.get("repositories", [])],
                 "repositories_total": page.get("total_count", 0),
                 "truncated": page.get("total_count", 0) > len(page.get("repositories", [])),

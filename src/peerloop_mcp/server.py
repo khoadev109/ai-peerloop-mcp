@@ -212,6 +212,19 @@ def _check_names(arguments: dict) -> None:
             raise ToolError(f"Input error: {name} must not contain a '.' or '..' part.")
 
 
+def _install_hint(exc: GitHubAPIError) -> str:
+    """GitHub answers 404 for a private repository the App cannot see, so a 404 or 403 on GitHub nearly always means
+    "the Peerloop GitHub App is not installed on the owner, or does not include this repository". Say what to do and give
+    the link, so the coding tool can show it to the user (a remote service cannot open the user's browser itself)."""
+    link = OAUTH.github_install_link()
+    if exc.label != "GitHub" or exc.status not in (403, 404) or not link:
+        return ""
+    return (" If this is a private repository, the Peerloop GitHub App is probably not installed on its owner or does not "
+            f"include this repository. Show the user this link and ask them to open it: {link} . They pick the owner account "
+            "and choose 'All repositories' (or this repository), save, and then you try again. If the owner is an organization "
+            "or another person, that owner has to install the App (an organization member can send the owners a request).")
+
+
 def _tool(fn):
     """Register a tool; a GitHub or input problem is raised as ToolError so the host sees isError, not a normal answer."""
 
@@ -234,7 +247,7 @@ def _tool(fn):
             raise
         except GitHubAPIError as exc:  # GitLabAPIError and BitbucketAPIError are subclasses
             done("platform_error", logging.WARNING, reason=str(exc))  # the message is written to be shown to the caller
-            raise ToolError(f"{exc.label} error: {exc}") from exc
+            raise ToolError(f"{exc.label} error: {exc}{_install_hint(exc)}") from exc
         except Exception as exc:  # noqa: BLE001 - a bug of the service: keep the traceback, then let the SDK answer
             done("exception", logging.ERROR, error=type(exc).__name__)
             logging.getLogger(f"{activity.LOGGER_NAME}.events").error("unexpected error in tool %s", fn.__name__, exc_info=True)
@@ -284,7 +297,12 @@ async def _status() -> str:
         if not result["installations"]:
             result["next"] = (
                 "The Peerloop GitHub App is not installed on any account you can access: "
-                "open install_url and choose the repositories."
+                "show the user install_url and ask them to open it and choose 'All repositories'."
+            )
+        elif any(i.get("repository_selection") == "selected" for i in result["installations"]):
+            result["next"] = (
+                "Peerloop can read only the repositories listed in `installations`. For another repository, show the user "
+                "install_url (or the manage_url of that installation) and ask them to choose 'All repositories' or add it."
             )
     return _result(result)
 
@@ -492,14 +510,62 @@ def _flow_started_here(request: Request, state: str) -> bool:
     return security.same(request.cookies.get(FLOW_COOKIE, ""), STORE.hash(state))
 
 
-async def _has_installation(access_token: str) -> bool:
-    """Is the Peerloop GitHub App installed anywhere this user can reach? Any doubt (a GitHub error) answers True: the
-    sign-in itself must never fail because of this extra check; `github_connection_status` still reports the truth."""
+async def _installations_overview(access_token: str) -> list[dict] | None:
+    """Where the Peerloop GitHub App is installed for this user (an empty list: nowhere). Any doubt (a GitHub error)
+    answers None: the sign-in itself must never fail because of this extra check; `connection_status` reports the truth."""
     try:
         async with GitHubClient(access_token) as client:
-            return bool(await client.list_installations(max_installations=1, max_repositories=1))
+            return await client.list_installations(max_installations=20, max_repositories=30)
     except Exception:  # noqa: BLE001 - fail open, see above
-        return True
+        return None
+
+
+def _github_manage_url(value: object) -> str | None:
+    """The page of one installation on GitHub, only when it really is a github.com address."""
+    return value if isinstance(value, str) and value.startswith("https://github.com/") else None
+
+
+def _repositories_page(installations: list[dict], state: str, csrf: str) -> str:
+    """Shown once after a GitHub sign-in when some installation reads only SELECTED repositories: what Peerloop can read,
+    and a link to change it, before the connection goes back to the coding tool."""
+    rows = []
+    for item in installations:
+        repos = [escape(str(r)) for r in item.get("repositories", [])]
+        if item.get("repository_selection") == "selected":
+            more = " …" if item.get("truncated") else ""
+            what = f"only {len(repos)} selected: " + (", ".join(repos) if repos else "none") + more
+        else:
+            what = "all repositories"
+        manage = _github_manage_url(item.get("manage_url"))
+        link = (f' <a href="{escape(manage, quote=True)}" target="_blank" rel="noopener noreferrer">Manage repositories</a>'
+                if manage else "")
+        rows.append(f"<li><strong>{escape(str(item.get('account', '')))}</strong>: {what}.{link}</li>")
+    add = OAUTH.github_install_link()
+    add_link = (f'<p><a class="btn" href="{escape(add, quote=True)}" target="_blank" rel="noopener noreferrer">'
+                "Install on another account or organization (new tab)</a></p>" if add else "")
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repositories Peerloop can read</title>
+<style>
+body{{font:16px/1.55 system-ui,sans-serif;background:#f5f7fa;color:#182230;margin:0;padding:40px 16px}}
+main{{max-width:680px;margin:auto;background:white;border:1px solid #dce2ea;border-radius:16px;padding:32px}}
+h1{{font-size:26px;margin:0 0 8px}} li{{margin:8px 0}} .muted{{color:#536273}}
+button{{font:inherit;font-weight:650;padding:12px 17px;border-radius:9px;cursor:pointer;border:1px solid #bcc7d5;background:white}}
+button.primary{{background:#1769e0;border-color:#1769e0;color:white}}
+a.btn{{font:inherit;font-weight:650;padding:10px 15px;border-radius:9px;border:1px solid #bcc7d5;color:#183047;text-decoration:none;display:inline-block}}
+</style></head><body><main>
+<h1>Signed in to GitHub</h1>
+<p>Peerloop can read these repositories through the GitHub App:</p>
+<ul>{"".join(rows)}</ul>
+<p class="muted">Missing a repository? Press <strong>Manage repositories</strong> (new tab), choose <strong>All repositories</strong>
+(then new repositories are included too) or add the repository, press Save on GitHub, then come back to this tab and press Continue.
+For an organization or another person's repository, its owner has to install the App.</p>
+{add_link}
+<form method="post" action="/oauth/github/continue">
+<input type="hidden" name="state" value="{escape(state, quote=True)}"><input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">
+<button class="primary" name="action" value="continue">Continue to your coding tool</button>
+<button name="action" value="deny">Cancel</button>
+</form></main></body></html>"""
 
 
 def _refused(state: str, error: str):
@@ -552,13 +618,24 @@ async def _callback(request: Request, platform: str):
         else:
             subject, login, access, refresh, expires_at = await exchange_platform_code(platform, code, callback_url)
         STORE.save_github_connection(subject, login, access, refresh, expires_at, int(time.time()))
-        if platform == platforms.GITHUB and not pending.get("install_offered") and not await _has_installation(access):
+        installations = (await _installations_overview(access)
+                         if platform == platforms.GITHUB and not pending.get("install_offered") else None)
+        if installations == []:
             # Signed in, but the App is installed nowhere this user can reach: send them to the install page now, once.
             # GitHub returns to the Setup URL (github_installed), which signs in again and lands here with the flag set.
             STORE.put_pending(state, {**pending, "install_offered": True}, int(time.time()) + 600)
             activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
                           outcome="sent_to_app_install")
             return RedirectResponse(OAUTH.github_install_url(state))
+        if installations and any(i.get("repository_selection") == "selected" for i in installations):
+            # Installed, but only on selected repositories: show what Peerloop can read and where to change it, once.
+            STORE.put_pending(state, {**pending, "install_offered": True, "subject": subject}, int(time.time()) + 600)
+            csrf = security.new_token()
+            activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
+                          outcome="shown_repositories")
+            page = HTMLResponse(_repositories_page(installations, state, csrf), headers=PAGE_HEADERS)
+            page.set_cookie(CSRF_COOKIE, csrf, max_age=600, **_cookie_options())
+            return page
         response = RedirectResponse(OAUTH.complete_github_authorization(pending, subject))
         response.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
         activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
@@ -786,6 +863,32 @@ async def github_installed(request: Request):
     return RedirectResponse(OAUTH.github_authorize_url(state))
 
 
+async def github_continue(request: Request):
+    """The button of the repositories page: send the connection back to the coding tool (or cancel it)."""
+    origin = request.headers.get("origin")
+    if origin and origin.rstrip("/") != PUBLIC_ORIGIN:
+        activity.emit("github_continue", logging.WARNING, outcome="wrong_origin")
+        return _text("This request came from another site and was refused.", 403)
+    form = await request.form()
+    state, csrf, action = str(form.get("state", "")), str(form.get("csrf", "")), str(form.get("action", ""))
+    if not security.same(csrf, request.cookies.get(CSRF_COOKIE, "")) or not _flow_started_here(request, state):
+        activity.emit("github_continue", logging.WARNING, outcome="csrf_or_browser_mismatch")
+        return _text("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
+    pending = STORE.pop_pending(state, int(time.time())) if state else None
+    if not pending or not pending.get("subject") or action not in {"continue", "deny"}:
+        activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")
+        return _text(EXPIRED, 400)
+    if action == "deny":
+        target = OAUTH.complete_github_authorization_error(pending, "access_denied")
+    else:
+        target = OAUTH.complete_github_authorization(pending, str(pending["subject"]))
+    activity.emit("github_continue", client=pending.get("client_id"), outcome="continued" if action == "continue" else "denied")
+    response = RedirectResponse(target, status_code=303)
+    response.delete_cookie(CSRF_COOKIE, path=COOKIE_PATH)
+    response.delete_cookie(FLOW_COOKIE, path=COOKIE_PATH)
+    return response
+
+
 def _add_platform_endpoints(mcp_app: Starlette) -> None:
     """One MCP address per platform (`/mcp/github`, `/mcp/gitlab`, `/mcp/bitbucket`) next to the old `/mcp`: the same
     server behind each, but each address is its own OAuth resource, so the sign-in of an entry knows which platform it is
@@ -802,6 +905,12 @@ def _add_platform_endpoints(mcp_app: Starlette) -> None:
             guard.app, guard.required_scopes, build_resource_metadata_url(resource))))
         extra += create_protected_resource_routes(
             resource_url=resource, authorization_servers=[AnyHttpUrl(PUBLIC_URL)], scopes_supported=["github:read"])
+    # Some clients look for the authorization-server metadata with the resource path inserted (RFC 8414 section 3.1)
+    # before the plain address; serve the same document there instead of a 404.
+    metadata = next((r for r in mcp_app.router.routes if getattr(r, "path", "") == "/.well-known/oauth-authorization-server"), None)
+    if metadata is not None:
+        for platform in platforms.ALL:
+            extra.append(Route(f"/.well-known/oauth-authorization-server/mcp/{platform}", endpoint=metadata.endpoint))
     mcp_app.router.routes[:0] = extra
 
 
@@ -859,6 +968,7 @@ def build_app(rate_rules: list[security.Rule] | None = None) -> Starlette:
         Route("/oauth/{platform}/consent", consent_submit, methods=["POST"]),
         Route("/webhooks/github", github_webhook, methods=["POST"]),
         Route("/oauth/github/installed", github_installed, methods=["GET"]),
+        Route("/oauth/github/continue", github_continue, methods=["POST"]),
         Route("/oauth/github/callback", github_callback, methods=["GET"]),
         Route("/oauth/gitlab/callback", gitlab_callback, methods=["GET"]),
         Route("/oauth/bitbucket/callback", bitbucket_callback, methods=["GET"]),

@@ -141,6 +141,15 @@ class ServerToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["github_login"], "khoa")
         self.assertEqual(status["install_url"], "https://github.com/apps/peerloop-test/installations/new")
         self.assertEqual(status["installations"][0]["repositories"], ["khoa/shop"])
+        self.assertIn("All repositories", status["next"], "selected repositories only: say how to add more")
+
+    async def test_status_has_no_hint_when_the_app_reads_all_repositories(self):
+        self.use_github({
+            "/user/installations": {"total_count": 1, "installations": [
+                {"id": 7, "account": {"login": "khoa", "type": "User"}, "repository_selection": "all"}]},
+            "/user/installations/7/repositories": {"total_count": 1, "repositories": [{"full_name": "khoa/shop"}]},
+        })
+        status = await self.call("github_connection_status")
         self.assertNotIn("next", status)
 
     async def test_status_says_so_when_the_app_is_installed_nowhere(self):
@@ -169,6 +178,14 @@ class ServerToolTests(unittest.IsolatedAsyncioTestCase):
             await self.call("list_pull_requests", owner="o", repo="r", state="nope")
         with self.assertRaisesRegex(ToolError, "Input error: pull_number"):
             await self.call("get_pull_request", owner="o", repo="r", pull_number=0)
+
+    async def test_a_github_404_tells_to_install_the_app_and_gives_the_link(self):
+        self.use_github({})  # every GitHub call answers 404
+        with self.assertRaises(ToolError) as caught:
+            await self.call("get_repository", owner="o", repo="r")
+        text = str(caught.exception)
+        self.assertIn("https://github.com/apps/peerloop-test/installations/new", text)
+        self.assertIn("All repositories", text)
 
     async def test_list_directory_and_branches_through_the_tools(self):
         self.use_github({
