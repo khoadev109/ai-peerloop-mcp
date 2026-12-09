@@ -1,0 +1,48 @@
+# python environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# packaging / build output
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# secrets and local config - never commit (.env.example is the template)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# local database (holds encrypted user tokens) and SQLite side files
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
+*.db
+
+# logs
+*.log
+
+# test, coverage and tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+
+# editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# local AI-tool settings (per-machine)
+.claude/settings.local.json
