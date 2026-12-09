@@ -624,9 +624,21 @@ class SignInTests(unittest.TestCase):
 
             with mock.patch.object(server, "exchange_platform_code", fake_exchange):
                 back = self.http.get(path, params={"state": state, "code": "c"}, follow_redirects=False)
-            self.assertEqual(back.status_code, 307, back.text)
+            self.assertEqual(back.status_code, 200, "a page that names the account, not a redirect")
+            self.assertIn(f'<span class="pill">{account[1]}</span>', back.text)
+            import re
+            new_csrf = re.search(r'name="csrf" value="([^"]+)"', back.text).group(1)
+            answer = lambda choice: self.http.post("/oauth/github/continue", data={"state": state, "csrf": new_csrf, "action": choice},
+                                                   follow_redirects=False)
+            switched = answer("switch")  # the user wants another account: back to the platform, request still alive
+            self.assertEqual(switched.status_code, 303)
+            self.assertEqual(urlsplit(switched.headers["location"]).netloc, "gitlab.com" if "gitlab" in path else "bitbucket.org")
+            self.assertEqual(answer("refresh").status_code, 400, "only the GitHub page has a list to refresh")
+            back = answer("continue")
+            self.assertEqual(back.status_code, 303, back.text)
             self.assertEqual(urlsplit(back.headers["location"]).netloc, urlsplit(LOCAL).netloc)
             self.assertEqual(parse_qs(urlsplit(back.headers["location"]).query)["state"], ["tool-state"])
+            self.assertIn(answer("continue").status_code, {400, 403}, "spent")
             stored = server.STORE.get_github_connection(account[0])
             self.assertEqual((stored["login"], stored["access_token"], stored["refresh_token"]), (account[1], "acc_tok", "ref_tok"))
             self.addCleanup(server.STORE.delete_github_connection, account[0])

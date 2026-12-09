@@ -618,6 +618,35 @@ App.{add_link}</p>
     return pages.page("Repositories Peerloop can read", body)
 
 
+def _account_page(platform: str, login: str, state: str, csrf: str) -> str:
+    """Shown once after a GitLab or Bitbucket sign-in: WHICH account is linked, before the connection goes back to the coding
+    tool. The buttons post to /oauth/github/continue (the one handler of these pages; the name is historical)."""
+    name = escape(platforms.label(platform))
+    hidden = (f'<input type="hidden" name="state" value="{escape(state, quote=True)}">'
+              f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">')
+    if platform == platforms.BITBUCKET:
+        other = (f'<p class="muted small">Bitbucket has no "sign in again" option: first sign out of Bitbucket in a new tab, '
+                 "then press the button below. If Bitbucket signs you in again by itself (Atlassian single sign-on), sign out at "
+                 "id.atlassian.com too, or use a private window.</p>"
+                 f'<div class="actions"><a class="btn" href="{BITBUCKET_SIGNOUT}" target="_blank" rel="noopener noreferrer">'
+                 "Sign out of Bitbucket (new tab)</a>")
+    else:
+        other = ('<p class="muted small">GitLab will ask you to sign in again, so you can pick another account.</p>'
+                 '<div class="actions">')
+    body = f"""<h1>Signed in to {name} <span class="pill">{escape(login)}</span></h1>
+<p class="lead">Peerloop will read the repositories this {name} account can read, read-only.</p>
+{pages.alert("info", f"Check that <strong>{escape(login)}</strong> is the account that owns the repositories you want to review. "
+                     "Peerloop links this one account to your coding tool.")}
+<form method="post" action="/oauth/github/continue">{hidden}
+<h2>This is the right account</h2>
+<div class="actions"><button class="primary" name="action" value="continue">Yes, continue to your coding tool</button></div>
+<h2>Another account</h2>
+{other}<button name="action" value="switch">Sign in with a different {name} account</button></div>
+<div class="actions"><button class="quiet danger" name="action" value="deny">Cancel</button></div>
+</form>"""
+    return pages.page(f"Signed in to {name}", body)
+
+
 def _refused(state: str, error: str):
     """The platform sent the user back without a code: cancelled, refused, or the account that is signed in to it in this
     browser may not use Peerloop. That must NOT kill the link (it used to: the request was deleted and the tool was told
@@ -684,6 +713,15 @@ async def _callback(request: Request, platform: str):
             activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
                           outcome="shown_repositories")
             page = HTMLResponse(_repositories_page(installations, state, csrf, login), headers=PAGE_HEADERS)
+            page.set_cookie(CSRF_COOKIE, csrf, max_age=600, **_cookie_options())
+            return page
+        if platform != platforms.GITHUB:
+            # GitLab / Bitbucket: show which account was linked, once, before the connection goes back to the tool.
+            STORE.put_pending(state, {**pending, "subject": subject}, int(time.time()) + 600)
+            csrf = security.new_token()
+            activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
+                          outcome="shown_account")
+            page = HTMLResponse(_account_page(platform, login, state, csrf), headers=PAGE_HEADERS)
             page.set_cookie(CSRF_COOKIE, csrf, max_age=600, **_cookie_options())
             return page
         response = RedirectResponse(OAUTH.complete_github_authorization(pending, subject))
@@ -921,10 +959,16 @@ async def github_continue(request: Request):
         if not pending or not pending.get("subject"):
             activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")
             return _notice(EXPIRED, 400)
-        STORE.put_pending(state, pending, now + 600)  # more time to use GitHub's page
+        STORE.put_pending(state, pending, now + 600)  # more time to use the page
+        platform = platforms.platform_of(str(pending["subject"]))
         if action == "switch":
-            activity.emit("github_continue", client=pending.get("client_id"), outcome="switch_account")
-            return RedirectResponse(OAUTH.github_authorize_url(state, switch=True), status_code=303)
+            activity.emit("github_continue", client=pending.get("client_id"), platform=platform, outcome="switch_account")
+            if platform == platforms.GITHUB:
+                return RedirectResponse(OAUTH.github_authorize_url(state, switch=True), status_code=303)
+            return RedirectResponse(platforms.authorize_url(platform, state, f"{PUBLIC_URL}/oauth/{platform}/callback", switch=True),
+                                    status_code=303)
+        if platform != platforms.GITHUB:  # only the GitHub page has a list to refresh
+            return _notice("Nothing to refresh for this code host. Press Continue, or sign in with a different account.", 400)
         connection = await asyncio.to_thread(STORE.get_github_connection, str(pending["subject"]))
         installations = await _installations_overview(connection["access_token"]) if connection else None
         if not connection or installations is None:
