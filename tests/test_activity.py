@@ -1,0 +1,151 @@
+"""Tests of the activity log (activity.py): what is written for a tool call and an OAuth step, and what never is.
+
+Run:  uv run python -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import httpx
+
+import support  # noqa: F401  (sets the environment: it must come before the service is imported)
+
+from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
+
+from peerloop_mcp import activity, server  # noqa: E402
+from peerloop_mcp.github_api import GitHubAPIError, GitHubClient  # noqa: E402
+
+
+class LineTests(unittest.TestCase):
+    def test_a_line_is_key_value_pairs_and_leaves_out_none(self):
+        self.assertEqual(activity.line("tool", tool="get_issue", ms=12, reason=None), "event=tool tool=get_issue ms=12")
+
+    def test_a_value_with_spaces_or_quotes_is_quoted_and_a_newline_cannot_split_the_record(self):
+        out = activity.line("x", reason='bad "thing"\nsecond line')
+        self.assertNotIn("\n", out)
+        self.assertIn('reason="bad \\"thing\\" second line"', out)
+
+    def test_a_long_value_is_cut(self):
+        self.assertLess(len(activity.line("x", reason="a" * 1000)), 200)
+
+    def test_the_user_is_a_short_hash_never_the_subject(self):
+        self.assertEqual(len(activity.who("12345")), 8)
+        self.assertNotIn("12345", activity.who("12345"))
+        self.assertEqual(activity.who("12345"), activity.who("12345"))
+        self.assertEqual(activity.who(None), "-")
+
+
+class ToolLogTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        token = SimpleNamespace(subject="gitlab:77", client_id="client-abc")
+        patcher = mock.patch.object(server, "get_access_token", return_value=token)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(server, "_subject", return_value="gitlab:77")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def use(self, handler):
+        @asynccontextmanager
+        async def fake_client():
+            async with GitHubClient("t", transport=httpx.MockTransport(handler)) as client:
+                yield client
+        patcher = mock.patch.object(server, "_client", fake_client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_a_good_call_logs_tool_platform_user_client_outcome_and_time_but_no_repository(self):
+        self.use(lambda request: httpx.Response(200, json={"full_name": "secret-owner/secret-repo", "default_branch": "main", "private": True, "html_url": "u"}))
+        with self.assertLogs("peerloop", "INFO") as logs:
+            await server.mcp.call_tool("get_repository", {"owner": "secret-owner", "repo": "secret-repo"})
+        text = "\n".join(logs.output)
+        for part in ("event=tool", "tool=get_repository", "platform=gitlab", f"user={activity.who('gitlab:77')}",
+                     "client=client-abc", "outcome=ok", "ms="):
+            self.assertIn(part, text)
+        self.assertNotIn("secret-owner", text)
+        self.assertNotIn("secret-repo", text)
+        self.assertNotIn("gitlab:77", text)
+
+    async def test_a_platform_error_is_a_warning_with_the_reason_shown_to_the_caller(self):
+        self.use(lambda request: httpx.Response(404, json={"message": "Not Found"}))
+        with self.assertLogs("peerloop", "INFO") as logs:
+            with self.assertRaises(ToolError):
+                await server.mcp.call_tool("get_repository", {"owner": "o", "repo": "r"})
+        self.assertTrue(any("outcome=platform_error" in line and line.startswith("WARNING") for line in logs.output))
+
+    async def test_an_input_error_is_logged_as_input_error(self):
+        with self.assertLogs("peerloop", "INFO") as logs:
+            with self.assertRaises(ToolError):
+                await server.mcp.call_tool("list_pull_requests", {"owner": "o", "repo": "r", "per_page": 0})
+        self.assertIn("outcome=input_error", "\n".join(logs.output))
+
+    async def test_a_bug_in_the_service_is_an_error_line_with_a_traceback(self):
+        @asynccontextmanager
+        async def broken():
+            raise KeyError("boom")
+            yield  # pragma: no cover
+        with mock.patch.object(server, "_client", broken), self.assertLogs("peerloop", "INFO") as logs:
+            with self.assertRaises(Exception):
+                await server.mcp.call_tool("get_repository", {"owner": "o", "repo": "r"})
+        text = "\n".join(logs.output)
+        self.assertIn("outcome=exception", text)
+        self.assertIn("KeyError", text)
+        self.assertIn("Traceback", text)
+
+
+class OAuthLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_an_unknown_client_id_is_logged_with_the_id(self):
+        with self.assertLogs("peerloop", "INFO") as logs:
+            self.assertIsNone(await server.OAUTH.get_client("stale-client-id"))
+        text = "\n".join(logs.output)
+        self.assertIn("outcome=unknown_client", text)
+        self.assertIn("client=stale-client-id", text)
+
+    async def test_an_unknown_access_token_is_logged_but_never_the_token(self):
+        with self.assertLogs("peerloop", "INFO") as logs:
+            self.assertIsNone(await server.OAUTH.load_access_token("super-secret-token-value"))
+        text = "\n".join(logs.output)
+        self.assertIn("event=access_token", text)
+        self.assertNotIn("super-secret-token-value", text)
+
+    async def test_a_registration_with_a_bad_redirect_is_logged(self):
+        from mcp.server.auth.provider import RegistrationError
+        from mcp.shared.auth import OAuthClientInformationFull
+        info = OAuthClientInformationFull(client_id="c1", client_name="Evil", redirect_uris=["http://evil.example/cb"])
+        with self.assertLogs("peerloop", "INFO") as logs:
+            with self.assertRaises(RegistrationError):
+                await server.OAUTH.register_client(info)
+        self.assertIn("outcome=redirect_not_allowed", "\n".join(logs.output))
+
+
+class SetupTests(unittest.TestCase):
+    def test_the_log_file_gets_the_lines(self):
+        logger = logging.getLogger("peerloop")
+        before = (list(logger.handlers), logger.propagate, logger.level, getattr(logger, "_peerloop_ready", False))
+        path = Path(support.TMP) / "logs" / "peerloop.log"
+        try:
+            logger._peerloop_ready = False  # type: ignore[attr-defined]
+            with mock.patch.dict(os.environ, {"PEERLOOP_LOG_FILE": str(path)}):
+                activity.setup()
+            activity.emit("probe", outcome="ok")
+            for handler in logger.handlers:
+                handler.flush()
+            self.assertIn("event=probe outcome=ok", path.read_text(encoding="utf-8"))
+        finally:
+            for handler in list(logger.handlers):
+                if handler not in before[0]:
+                    logger.removeHandler(handler)
+                    handler.close()
+            logger.propagate, logger._peerloop_ready = before[1], before[3]  # type: ignore[attr-defined]
+            logger.setLevel(before[2])
+
+
+if __name__ == "__main__":
+    unittest.main()
