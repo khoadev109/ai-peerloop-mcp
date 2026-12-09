@@ -741,7 +741,7 @@ class PerPlatformEntryTests(unittest.TestCase):
 
     def test_the_gitlab_page_shows_the_real_gitlab_scope(self):
         _, page, _ = self.open_consent("gitlab")
-        self.assertIn("access: <code>read_api, read-only</code>", page.text)
+        self.assertIn("<dt>Access</dt><dd><code>read_api, read-only</code>", page.text)
 
     def test_the_old_shared_address_still_shows_the_chooser(self):
         client = self.http.post("/register", json={

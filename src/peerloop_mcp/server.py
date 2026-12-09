@@ -32,7 +32,7 @@ from peerloop_mcp import env as _env
 
 _env.load()  # a `.env` file of the project fills in what the environment leaves unset (before anything reads it)
 
-from peerloop_mcp import activity, http_pool, platforms, security  # noqa: E402
+from peerloop_mcp import activity, http_pool, pages, platforms, security  # noqa: E402
 from peerloop_mcp.auth_store import AuthStore  # noqa: E402
 from peerloop_mcp.bitbucket_api import BitbucketAPIError, BitbucketClient  # noqa: E402
 from peerloop_mcp.diff_cache import DiffCache  # noqa: E402
@@ -503,6 +503,14 @@ def _cookie_options() -> dict:
     return {"httponly": True, "samesite": "lax", "secure": PUBLIC_URL.startswith("https://"), "path": COOKIE_PATH}
 
 
+def _notice(message: str, status: int) -> HTMLResponse:
+    """What a person sees in the browser when a link cannot be used (expired, wrong browser, refused...)."""
+    title = {400: "This link cannot be used", 403: "Request refused", 404: "Page not found", 502: "Sign-in could not finish"}.get(
+        status, "Peerloop")
+    kind = "info" if status < 400 else "error"
+    return HTMLResponse(pages.message_page(title, message, kind), status_code=status, headers=PAGE_HEADERS)
+
+
 def _text(message: str, status: int) -> PlainTextResponse:
     return PlainTextResponse(message, status_code=status, headers=PAGE_HEADERS)
 
@@ -561,65 +569,53 @@ def _repositories_page(installations: list[dict], state: str, csrf: str, login: 
         else:
             what = "all repositories"
         manage = _github_manage_url(item.get("manage_url"))
-        link = (f' <a href="{escape(manage, quote=True)}" target="_blank" rel="noopener noreferrer">Choose repositories on GitHub</a>'
-                if manage else "")
+        link = (f'<br><a href="{escape(manage, quote=True)}" target="_blank" rel="noopener noreferrer">'
+                "Choose repositories on GitHub</a>" if manage else "")
         rows.append(f"<li><strong>{escape(str(item.get('account', '')))}</strong>: {what}.{link}</li>")
     add = OAUTH.github_install_link()
     add_link = (f' <a href="{escape(add, quote=True)}" target="_blank" rel="noopener noreferrer">'
                 "Install on another account or organization</a>." if add else "")
-    who = f" as <strong>{escape(login)}</strong>" if login else ""
+    who = f' <span class="pill">{escape(login)}</span>' if login else ""
     result = ""
     if check and check.get("ok") is True:
-        result = f'<p class="good">✔ Peerloop can read <strong>{escape(str(check["repo"]))}</strong>. Press Continue.</p>'
+        result = pages.alert("ok", f'✔ Peerloop can read <strong>{escape(str(check["repo"]))}</strong>. Press '
+                                   "<strong>Yes, continue to your coding tool</strong>.")
     elif check and check.get("ok") is False:
-        result = (f'<p class="bad">✖ Peerloop cannot read <strong>{escape(str(check["repo"]))}</strong> yet. Add it on GitHub '
-                  "(step 1 below), press <strong>Save</strong> there, then press Check again. If it belongs to another GitHub "
-                  "account, use <strong>Sign in with a different GitHub account</strong>.</p>")
+        result = pages.alert("error", f'✖ Peerloop cannot read <strong>{escape(str(check["repo"]))}</strong> yet. Add it on GitHub '
+                                      "(step 1 below), press <strong>Save</strong> there, then press Check again. If it belongs to "
+                                      "another GitHub account, use <strong>Sign in with a different GitHub account</strong>.")
     elif check and check.get("ok") is None:
-        result = ('<p class="bad">Type a repository as <code>owner/name</code> or paste its GitHub address, for example '
-                  "<code>acme/shop</code>.</p>")
+        result = pages.alert("warn", "Type a repository as <code>owner/name</code> or paste its GitHub address, for example "
+                                     "<code>acme/shop</code>.")
     typed = escape(str(check["repo"]), quote=True) if check else ""
     hidden = (f'<input type="hidden" name="state" value="{escape(state, quote=True)}">'
               f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">')
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Repositories Peerloop can read</title>
-<style>
-body{{font:16px/1.55 system-ui,sans-serif;background:#f5f7fa;color:#182230;margin:0;padding:40px 16px}}
-main{{max-width:680px;margin:auto;background:white;border:1px solid #dce2ea;border-radius:16px;padding:32px}}
-h1{{font-size:26px;margin:0 0 8px}} h2{{font-size:17px;margin:26px 0 6px}} li{{margin:8px 0}} .muted{{color:#536273}}
-.good{{color:#0f6b3a;font-weight:650}} .bad{{color:#a02020;font-weight:650}}
-button{{font:inherit;font-weight:650;padding:12px 17px;border-radius:9px;cursor:pointer;border:1px solid #bcc7d5;background:white}}
-button.primary{{background:#1769e0;border-color:#1769e0;color:white}}
-input[type=text]{{font:inherit;padding:11px 12px;border-radius:9px;border:1px solid #bcc7d5;width:min(100%,320px)}}
-.row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center}}
-.default{{position:absolute;left:-9999px}}
-</style></head><body><main>
-<h1>Signed in to GitHub{who}</h1>
-<p>Peerloop can read these repositories through the GitHub App:</p>
-<ul>{"".join(rows)}</ul>
-<p>This list comes from GitHub. Peerloop does not store your choice: what you pick on GitHub's page counts, but only after you press <strong>Save</strong> there.</p>
+    body = f"""<h1>Signed in to GitHub{who}</h1>
+<p class="lead">Peerloop can read these repositories through the GitHub App.</p>
+<ul class="repos">{"".join(rows)}</ul>
+{pages.alert("info", "This list comes from GitHub. Peerloop does not store your choice: what you pick on GitHub counts, but only after you press <strong>Save</strong> there.")}
 {result}
 <form method="post" action="/oauth/github/continue">{hidden}
-<button class="default" name="action" value="refresh" tabindex="-1" aria-hidden="true">Refresh</button>
+<button class="default-submit" name="action" value="refresh" tabindex="-1" aria-hidden="true">Refresh</button>
 <h2>Is your repository in the list?</h2>
-<div class="row"><button class="primary" name="action" value="continue">Yes, continue to your coding tool</button></div>
+<div class="actions"><button class="primary" name="action" value="continue">Yes, continue to your coding tool</button></div>
 <h2>No, it is under this GitHub account</h2>
-<ol>
+<ol class="steps">
 <li>Press <strong>Choose repositories on GitHub</strong> in the list above (new tab). Choose <strong>All repositories</strong>
 (new repositories are then included too) or add the repository, and press <strong>Save</strong>.</li>
-<li>Come back to this tab, type the repository below and press <strong>Check</strong> (or press <strong>Refresh list</strong>).</li>
-<li>When you see the green tick, press <strong>Yes, continue</strong>.</li>
+<li>Come back to this tab, type the repository below and press <strong>Check / Refresh list</strong>.</li>
+<li>When you see the green tick, press <strong>Yes, continue to your coding tool</strong>.</li>
 </ol>
-<div class="row"><input type="text" name="repo" value="{typed}" placeholder="owner/name or GitHub address" autocomplete="off">
+<div class="actions"><input type="text" name="repo" value="{typed}" placeholder="owner/name or GitHub address" autocomplete="off">
 <button name="action" value="refresh">Check / Refresh list</button></div>
-<h2>No, it belongs to another GitHub account or organization</h2>
-<p class="muted">Sign in again with that account (if GitHub does not offer the choice, sign out of GitHub in another tab first),
+<h2>No, it belongs to another account or organization</h2>
+<p class="muted small">Sign in again with that account (if GitHub does not offer the choice, sign out of GitHub in another tab first),
 choose the repositories there and come back. For an organization or another person's repository, its owner has to install the
 App.{add_link}</p>
-<div class="row"><button name="action" value="switch">Sign in with a different GitHub account</button>
-<button name="action" value="deny">Cancel</button></div>
-</form></main></body></html>"""
+<div class="actions"><button name="action" value="switch">Sign in with a different GitHub account</button>
+<button class="quiet danger" name="action" value="deny">Cancel</button></div>
+</form>"""
+    return pages.page("Repositories Peerloop can read", body)
 
 
 def _refused(state: str, error: str):
@@ -652,10 +648,10 @@ async def _callback(request: Request, platform: str):
     state = request.query_params.get("state", "")
     if not state or not STORE.get_pending(state, int(time.time())):
         activity.emit("signin_callback", logging.WARNING, platform=platform, outcome="expired_or_unknown_state")
-        return _text("OAuth request expired or invalid. Start connecting again from your coding tool.", 400)
+        return _notice("OAuth request expired or invalid. Start connecting again from your coding tool.", 400)
     if not _flow_started_here(request, state):
         activity.emit("signin_callback", logging.WARNING, platform=platform, outcome="other_browser")
-        return _text("This sign-in was not started in this browser. Reconnect Peerloop MCP in your coding tool.", 400)
+        return _notice("This sign-in was not started in this browser. Reconnect Peerloop MCP in your coding tool.", 400)
     error = request.query_params.get("error")
     code = request.query_params.get("code")
     if error or not code:
@@ -663,7 +659,7 @@ async def _callback(request: Request, platform: str):
     pending = STORE.pop_pending(state, int(time.time()))
     if not pending:
         activity.emit("signin_callback", logging.WARNING, platform=platform, outcome="expired_or_unknown_state")
-        return _text("OAuth request expired or invalid. Start connecting again from your coding tool.", 400)
+        return _notice("OAuth request expired or invalid. Start connecting again from your coding tool.", 400)
 
     callback_url = f"{PUBLIC_URL}/oauth/{platform}/callback"
     try:
@@ -700,7 +696,7 @@ async def _callback(request: Request, platform: str):
         activity.emit("signin_callback", logging.ERROR, platform=platform, client=pending.get("client_id"),
                       outcome="exchange_failed", error=type(exc).__name__, http=status,
                       reason=str(exc) if isinstance(exc, RuntimeError) else None)  # our own messages, never a platform body
-        return _text(f"Could not finish {name} sign-in. Check Peerloop's {name} setup and try again.", 502)
+        return _notice(f"Could not finish {name} sign-in. Check Peerloop's {name} setup and try again.", 502)
 
 
 async def github_callback(request: Request):
@@ -725,31 +721,33 @@ def _consent_page(pending: dict, state: str, csrf: str, only: str | None = None,
                      platforms.BITBUCKET: "read-only"}.get(only, "read-only"))
     on = [only] if only and platforms.configured(only) else ([] if only else platforms.enabled())
     primary = ' class="primary"' if only else ""
-    permissions, buttons = [], []
+    permissions, groups = [], []
     if platforms.GITHUB in on:
         permissions += [
             "<li><strong>GitHub</strong> (a GitHub App, all read-only): Contents, Pull requests, Issues, Checks and Metadata."
             " GitHub requires the basic Metadata permission.</li>"]
-        buttons += ['<button class="primary" name="action" value="install">GitHub: Install app and choose repositories</button>',
+        groups.append(("GitHub", ['<button class="primary" name="action" value="install">GitHub: Install app and choose repositories</button>',
                     '<button name="action" value="start">GitHub: Already installed? Continue to sign-in</button>',
                     '<button name="action" value="switch">GitHub: Use a different account</button>',
                     # "Use a different account" only helps when GitHub offers the choice; signing out first always works.
                     f'<a class="btn" href="{GITHUB_SIGNOUT}" target="_blank" rel="noopener noreferrer">'
-                    'GitHub: Sign out first (new tab)</a>']
+                    'GitHub: Sign out first (new tab)</a>']))
     if platforms.GITLAB in on:
         permissions += [f"<li><strong>GitLab</strong> (<code>{platforms.GITLAB_SCOPE}</code>, read-only): projects, merge requests, "
                         "issues, pipelines and files you can read.</li>"]
-        buttons += [f'<button{primary} name="action" value="start_gitlab">Continue with GitLab</button>',
-                    '<button name="action" value="switch_gitlab">GitLab: Use a different account</button>']
+        groups.append(("GitLab", [f'<button{primary} name="action" value="start_gitlab">Continue with GitLab</button>',
+                                 '<button name="action" value="switch_gitlab">GitLab: Use a different account</button>']))
     if platforms.BITBUCKET in on:
         permissions += ["<li><strong>Bitbucket</strong> (read-only): account, repositories, pull requests, issues and pipelines.</li>"]
-        buttons += [f'<button{primary} name="action" value="start_bitbucket">Continue with Bitbucket</button>',
+        groups.append(("Bitbucket", [f'<button{primary} name="action" value="start_bitbucket">Continue with Bitbucket</button>',
                     # Bitbucket documents no "sign in again" parameter: open its sign-out page, then come back and continue.
                     f'<a class="btn" href="{BITBUCKET_SIGNOUT}" target="_blank" rel="noopener noreferrer">'
-                    'Bitbucket: Use a different account</a>']
+                    'Bitbucket: Use a different account</a>']))
     host = escape(platforms.label(only)) if only else "your code host"
-    if not buttons:
-        buttons = [f"<p>{host if only else 'No code host'} is not set up on this service yet.</p>"]
+    if not groups:
+        groups = [("", [f"<p>{host if only else 'No code host'} is not set up on this service yet.</p>"])]
+    actions = "".join((f"<h2>{label}</h2>" if len(groups) > 1 and label else "") + f'<div class="actions">{"".join(items)}</div>'
+                       for label, items in groups)
     if only == platforms.GITHUB:
         note = ("GitHub: for private repositories, install the Peerloop GitHub App and select the repositories it may access; "
                 "GitHub shows the exact permissions and repository selection before you approve.")
@@ -771,44 +769,32 @@ def _consent_page(pending: dict, state: str, csrf: str, only: str | None = None,
     choose = "" if only else "Choose ONE platform for this connection."
     notice = ""
     if refused:
-        notice = (f'<div class="who" style="background:#fdecec;border-color:#e3b4b4"><strong>{host} did not finish the sign-in.</strong> '
-                  f"It was cancelled, or {host} refused the account that is signed in to it in this browser. "
-                  "Nothing was sent to your coding tool and this page is still valid. To use another account: press "
-                  "'Use a different account', or sign out of the code host in the new tab and press Continue again, or open this "
-                  "page in a private window. Press Cancel to stop.</div>")
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Connect {host} to Peerloop</title>
-<style>
-body{{font:16px/1.55 system-ui,sans-serif;background:#f5f7fa;color:#182230;margin:0;padding:40px 16px}}
-main{{max-width:680px;margin:auto;background:white;border:1px solid #dce2ea;border-radius:16px;padding:32px;box-shadow:0 8px 32px #15243a12}}
-h1{{font-size:28px;margin:0 0 8px}} .muted{{color:#536273}} ul{{padding-left:22px}} li{{margin:8px 0}}
-.who{{background:#fff8e6;border:1px solid #f0d58a;border-radius:10px;padding:14px 16px;margin:18px 0;font-size:15px}}
-.who code{{word-break:break-all}}
-.buttons{{display:flex;flex-wrap:wrap;gap:12px;margin-top:26px}}
-button{{font:inherit;font-weight:650;padding:12px 17px;border-radius:9px;cursor:pointer;border:1px solid #bcc7d5;background:white;color:#183047}}
-a.btn{{font:inherit;font-weight:650;padding:12px 17px;border-radius:9px;border:1px solid #bcc7d5;background:white;color:#183047;text-decoration:none;display:inline-block}}
-button.primary{{background:#1769e0;border-color:#1769e0;color:white}} button.deny{{border-color:#e3b4b4;color:#8a2d2d}}
-.note{{background:#f2f6fc;border-radius:10px;padding:14px 16px;margin-top:22px;font-size:14px}}
-</style></head><body><main>
-<h1>Connect {host} to Peerloop</h1>
-{notice}<div class="who"><strong>{name}</strong> asks to read your repositories through Peerloop
-(access: <code>{access}</code>).<br>After you approve, the result is sent to <code>{redirect}</code>.
-Continue only if you just started this from your own coding tool.</div>
-<p class="muted">Peerloop needs read access to the repositories you choose so it can inspect code, pull requests, CI checks, commits, and issues for a review. {choose}</p>
-<h2>Permissions requested</h2><ul>
+        notice = pages.alert("error", f"<strong>{host} did not finish the sign-in.</strong> "
+                             f"It was cancelled, or {host} refused the account that is signed in to it in this browser. "
+                             "Nothing was sent to your coding tool and this page is still valid. To use another account: press "
+                             "'Use a different account', or sign out of the code host in the new tab and press Continue again, or open this "
+                             "page in a private window. Press Cancel to stop.")
+    body = f"""<h1>Connect {host} to Peerloop</h1>
+<p class="lead"><strong>{name}</strong> asks to read your repositories through Peerloop.</p>
+{notice}<dl class="facts">
+<div><dt>Requested by</dt><dd>{name}</dd></div>
+<div><dt>Access</dt><dd><code>{access}</code></dd></div>
+<div><dt>Result sent to</dt><dd><code>{redirect}</code></dd></div>
+</dl>
+{pages.alert("warn", "Continue only if you just started this from your own coding tool.")}
+<h2>What Peerloop can read</h2>
+<p class="muted small" style="margin-top:0">It inspects code, pull requests, CI checks, commits and issues of the repositories you allow, for a review. {choose}</p>
+<ul class="plain">
 {"".join(permissions)}
 </ul>
-<p>Peerloop cannot push commits, change files, write comments, or merge pull requests with these permissions.</p>
-<div class="note">{note}</div>
+<p class="small"><strong>Peerloop cannot</strong> push commits, change files, write comments or merge pull requests.</p>
 <form method="post" action="/oauth/{only or 'choose'}/consent">
 <input type="hidden" name="state" value="{escape(state, quote=True)}"><input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">
-<div class="buttons">
-{"".join(buttons)}
-<button class="deny" name="action" value="deny">Cancel</button>
-</div></form>
-<p class="muted" style="margin-top:22px;font-size:13px">Your password is entered only on the platform's own site. Peerloop stores an encrypted access token so future reviews do not need another approval.</p>
-</main></body></html>"""
+{actions}
+<div class="actions"><button class="quiet danger" name="action" value="deny">Cancel</button></div></form>
+<details><summary>About signing in and using another account</summary><p>{note}</p></details>
+<footer>Your password is entered only on the platform's own site. Peerloop stores an encrypted access token so future reviews do not need another approval.</footer>"""
+    return pages.page(f"Connect {host} to Peerloop", body)
 
 
 def _consent_platform(request: Request) -> str | None:
@@ -829,12 +815,12 @@ async def consent(request: Request):
     """Say WHO is asking and what for, before anything is sent to the code host. One page per platform."""
     page = _consent_platform(request)
     if page is None:
-        return _text("Not found.", 404)
+        return _notice("Not found.", 404)
     state = request.query_params.get("state", "")
     pending = STORE.get_pending(state, int(time.time())) if state else None
     if not pending:
         activity.emit("consent_page", logging.WARNING, platform=page, outcome="expired_or_unknown_state")
-        return _text(EXPIRED, 400)
+        return _notice(EXPIRED, 400)
     elsewhere = _consent_redirect(pending, state, page)
     if elsewhere:
         return RedirectResponse(elsewhere, status_code=303)
@@ -851,23 +837,23 @@ async def consent_submit(request: Request):
     """The user's decision. A POST that carries the page's CSRF token: a link or a form on another site cannot make it."""
     page = _consent_platform(request)
     if page is None:
-        return _text("Not found.", 404)
+        return _notice("Not found.", 404)
     origin = request.headers.get("origin")
     if origin and origin.rstrip("/") != PUBLIC_ORIGIN:
         activity.emit("consent_submit", logging.WARNING, platform=page, outcome="wrong_origin")
-        return _text("This request came from another site and was refused.", 403)
+        return _notice("This request came from another site and was refused.", 403)
     form = await request.form()
     state, csrf, action = str(form.get("state", "")), str(form.get("csrf", "")), str(form.get("action", ""))
     if not security.same(csrf, request.cookies.get(CSRF_COOKIE, "")):
         activity.emit("consent_submit", logging.WARNING, platform=page, outcome="csrf_mismatch_or_cookie_missing")
-        return _text("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
+        return _notice("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
     pending = STORE.get_pending(state, int(time.time())) if state else None
     if not pending:
         activity.emit("consent_submit", logging.WARNING, platform=page, outcome="expired_or_unknown_state")
-        return _text(EXPIRED, 400)
+        return _notice(EXPIRED, 400)
     if _consent_redirect(pending, state, page):
         activity.emit("consent_submit", logging.WARNING, platform=page, client=pending.get("client_id"), outcome="wrong_platform_page")
-        return _text("This page is for another code host than the one this connection was made for.", 400)
+        return _notice("This page is for another code host than the one this connection was made for.", 400)
     allowed = {"deny"} | {"choose": {"install", "start", "switch", "start_gitlab", "switch_gitlab", "start_bitbucket"},
                           platforms.GITHUB: {"install", "start", "switch"},
                           platforms.GITLAB: {"start_gitlab", "switch_gitlab"},
@@ -875,7 +861,7 @@ async def consent_submit(request: Request):
     activity.emit("consent_submit", platform=page, client=pending.get("client_id"), action=action,
                   outcome="allowed" if action in allowed else "unknown_action")
     if action not in allowed:
-        return _text("Unknown choice, or that platform is not set up on this service.", 400)
+        return _notice("Unknown choice, or that platform is not set up on this service.", 400)
     if action == "deny":
         STORE.pop_pending(state, int(time.time()))
         target = OAUTH.complete_github_authorization_error(pending, "access_denied")
@@ -886,7 +872,7 @@ async def consent_submit(request: Request):
         platform = action.split("_", 1)[1]
         target = platforms.authorize_url(platform, state, f"{PUBLIC_URL}/oauth/{platform}/callback", switch=action.startswith("switch"))
     else:
-        return _text("Unknown choice, or that platform is not set up on this service.", 400)
+        return _notice("Unknown choice, or that platform is not set up on this service.", 400)
     response = RedirectResponse(target, status_code=303)
     response.delete_cookie(CSRF_COOKIE, path=COOKIE_PATH)
     if action == "deny":
@@ -904,15 +890,15 @@ async def github_installed(request: Request):
     setup_action = request.query_params.get("setup_action", "")
     if not state and installation_id.isdigit() and setup_action in {"install", "update"}:
         # The App was installed from GitHub's own page (no sign-in of ours in progress): nothing to continue here.
-        return _text("The Peerloop GitHub App is installed. You can close this tab and tell your coding tool to "
+        return _notice("The Peerloop GitHub App is installed. You can close this tab and tell your coding tool to "
                      "continue: it checks the connection again.", 200)
     if not pending or not installation_id.isdigit() or setup_action not in {"install", "update"}:
         activity.emit("github_installed", logging.WARNING, outcome="incomplete", pending=bool(pending),
                       setup_action=setup_action if setup_action in {"install", "update"} else "other")
-        return _text("GitHub did not complete the Peerloop App installation. Return to the coding tool and try again.", 400)
+        return _notice("GitHub did not complete the Peerloop App installation. Return to the coding tool and try again.", 400)
     if not _flow_started_here(request, state):
         activity.emit("github_installed", logging.WARNING, client=pending.get("client_id"), outcome="other_browser")
-        return _text("This sign-in was not started in this browser. Reconnect Peerloop MCP in your coding tool.", 400)
+        return _notice("This sign-in was not started in this browser. Reconnect Peerloop MCP in your coding tool.", 400)
     activity.emit("github_installed", client=pending.get("client_id"), outcome="ok", setup_action=setup_action)
     return RedirectResponse(OAUTH.github_authorize_url(state))
 
@@ -923,18 +909,18 @@ async def github_continue(request: Request):
     origin = request.headers.get("origin")
     if origin and origin.rstrip("/") != PUBLIC_ORIGIN:
         activity.emit("github_continue", logging.WARNING, outcome="wrong_origin")
-        return _text("This request came from another site and was refused.", 403)
+        return _notice("This request came from another site and was refused.", 403)
     form = await request.form()
     state, csrf, action = str(form.get("state", "")), str(form.get("csrf", "")), str(form.get("action", ""))
     if not security.same(csrf, request.cookies.get(CSRF_COOKIE, "")) or not _flow_started_here(request, state):
         activity.emit("github_continue", logging.WARNING, outcome="csrf_or_browser_mismatch")
-        return _text("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
+        return _notice("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
     now = int(time.time())
     if action in {"refresh", "switch"}:
         pending = STORE.pop_pending(state, now) if state else None  # put back below: this only extends the time
         if not pending or not pending.get("subject"):
             activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")
-            return _text(EXPIRED, 400)
+            return _notice(EXPIRED, 400)
         STORE.put_pending(state, pending, now + 600)  # more time to use GitHub's page
         if action == "switch":
             activity.emit("github_continue", client=pending.get("client_id"), outcome="switch_account")
@@ -942,7 +928,7 @@ async def github_continue(request: Request):
         connection = await asyncio.to_thread(STORE.get_github_connection, str(pending["subject"]))
         installations = await _installations_overview(connection["access_token"]) if connection else None
         if not connection or installations is None:
-            return _text("Could not read your repositories from GitHub just now. Wait a moment and press Back, or reconnect "
+            return _notice("Could not read your repositories from GitHub just now. Wait a moment and press Back, or reconnect "
                          "Peerloop MCP in your coding tool.", 502)
         typed = str(form.get("repo", "")).strip()
         check = await _check_repository(connection["access_token"], typed) if typed else None
@@ -952,7 +938,7 @@ async def github_continue(request: Request):
     pending = STORE.pop_pending(state, now) if state else None
     if not pending or not pending.get("subject") or action not in {"continue", "deny"}:
         activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")
-        return _text(EXPIRED, 400)
+        return _notice(EXPIRED, 400)
     if action == "deny":
         target = OAUTH.complete_github_authorization_error(pending, "access_denied")
     else:

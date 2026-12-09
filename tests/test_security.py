@@ -139,7 +139,7 @@ class ConsentFlowTests(unittest.TestCase):
 
     def test_the_consent_page_says_who_asks_and_where_the_answer_goes(self):
         _, _, page = self.open_consent("Claude Code")
-        for text in ("Claude Code", LOCAL, "access: <code>read-only</code>", "Install app and choose repositories", "Already installed?",
+        for text in ("Claude Code", LOCAL, "<dt>Access</dt><dd><code>read-only</code>", "Install app and choose repositories", "Already installed?",
                      "Cancel", "Contents", "Issues", "Checks"):
             self.assertIn(text, page.text)
         self.assertIn('method="post"', page.text)
