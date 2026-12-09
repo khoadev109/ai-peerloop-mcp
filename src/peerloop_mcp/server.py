@@ -9,6 +9,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from html import escape
@@ -525,9 +526,32 @@ def _github_manage_url(value: object) -> str | None:
     return value if isinstance(value, str) and value.startswith("https://github.com/") else None
 
 
-def _repositories_page(installations: list[dict], state: str, csrf: str) -> str:
-    """Shown once after a GitHub sign-in when some installation reads only SELECTED repositories: what Peerloop can read,
-    and a link to change it, before the connection goes back to the coding tool."""
+def _repo_ref(value: str) -> tuple[str, str] | None:
+    """`owner/name` or a github.com address of a repository, as (owner, name); None for anything else."""
+    match = re.fullmatch(r"(?:https?://github\.com/)?([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100}?)(?:\.git)?/?", value.strip())
+    return (match.group(1), match.group(2)) if match else None
+
+
+async def _check_repository(access_token: str, value: str) -> dict:
+    """Can the signed-in account read this repository through the App right now? {repo, ok}; repo is what the user typed."""
+    ref = _repo_ref(value)
+    if not ref:
+        return {"repo": value.strip()[:120], "ok": None}
+    try:
+        async with GitHubClient(access_token) as client:
+            await client.get_repository(*ref)
+        return {"repo": f"{ref[0]}/{ref[1]}", "ok": True}
+    except GitHubAPIError:
+        return {"repo": f"{ref[0]}/{ref[1]}", "ok": False}
+    except Exception:  # noqa: BLE001 - a GitHub outage must not break the page
+        return {"repo": f"{ref[0]}/{ref[1]}", "ok": None}
+
+
+def _repositories_page(installations: list[dict], state: str, csrf: str, login: str | None = None,
+                       check: dict | None = None) -> str:
+    """Shown once after a GitHub sign-in when some installation reads only SELECTED repositories. It says WHICH GitHub
+    account is signed in, what Peerloop can read, and the three ways out: continue, change the repositories on GitHub and
+    refresh, or sign in with another account. `check` is the result of the "can you read this repository?" box."""
     rows = []
     for item in installations:
         repos = [escape(str(r)) for r in item.get("repositories", [])]
@@ -537,34 +561,64 @@ def _repositories_page(installations: list[dict], state: str, csrf: str) -> str:
         else:
             what = "all repositories"
         manage = _github_manage_url(item.get("manage_url"))
-        link = (f' <a href="{escape(manage, quote=True)}" target="_blank" rel="noopener noreferrer">Manage repositories</a>'
+        link = (f' <a href="{escape(manage, quote=True)}" target="_blank" rel="noopener noreferrer">Choose repositories on GitHub</a>'
                 if manage else "")
         rows.append(f"<li><strong>{escape(str(item.get('account', '')))}</strong>: {what}.{link}</li>")
     add = OAUTH.github_install_link()
-    add_link = (f'<p><a class="btn" href="{escape(add, quote=True)}" target="_blank" rel="noopener noreferrer">'
-                "Install on another account or organization (new tab)</a></p>" if add else "")
+    add_link = (f' <a href="{escape(add, quote=True)}" target="_blank" rel="noopener noreferrer">'
+                "Install on another account or organization</a>." if add else "")
+    who = f" as <strong>{escape(login)}</strong>" if login else ""
+    result = ""
+    if check and check.get("ok") is True:
+        result = f'<p class="good">✔ Peerloop can read <strong>{escape(str(check["repo"]))}</strong>. Press Continue.</p>'
+    elif check and check.get("ok") is False:
+        result = (f'<p class="bad">✖ Peerloop cannot read <strong>{escape(str(check["repo"]))}</strong> yet. Add it on GitHub '
+                  "(step 1 below), press <strong>Save</strong> there, then press Check again. If it belongs to another GitHub "
+                  "account, use <strong>Sign in with a different GitHub account</strong>.</p>")
+    elif check and check.get("ok") is None:
+        result = ('<p class="bad">Type a repository as <code>owner/name</code> or paste its GitHub address, for example '
+                  "<code>acme/shop</code>.</p>")
+    typed = escape(str(check["repo"]), quote=True) if check else ""
+    hidden = (f'<input type="hidden" name="state" value="{escape(state, quote=True)}">'
+              f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">')
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Repositories Peerloop can read</title>
 <style>
 body{{font:16px/1.55 system-ui,sans-serif;background:#f5f7fa;color:#182230;margin:0;padding:40px 16px}}
 main{{max-width:680px;margin:auto;background:white;border:1px solid #dce2ea;border-radius:16px;padding:32px}}
-h1{{font-size:26px;margin:0 0 8px}} li{{margin:8px 0}} .muted{{color:#536273}}
+h1{{font-size:26px;margin:0 0 8px}} h2{{font-size:17px;margin:26px 0 6px}} li{{margin:8px 0}} .muted{{color:#536273}}
+.good{{color:#0f6b3a;font-weight:650}} .bad{{color:#a02020;font-weight:650}}
 button{{font:inherit;font-weight:650;padding:12px 17px;border-radius:9px;cursor:pointer;border:1px solid #bcc7d5;background:white}}
 button.primary{{background:#1769e0;border-color:#1769e0;color:white}}
-a.btn{{font:inherit;font-weight:650;padding:10px 15px;border-radius:9px;border:1px solid #bcc7d5;color:#183047;text-decoration:none;display:inline-block}}
+input[type=text]{{font:inherit;padding:11px 12px;border-radius:9px;border:1px solid #bcc7d5;width:min(100%,320px)}}
+.row{{display:flex;gap:10px;flex-wrap:wrap;align-items:center}}
+.default{{position:absolute;left:-9999px}}
 </style></head><body><main>
-<h1>Signed in to GitHub</h1>
+<h1>Signed in to GitHub{who}</h1>
 <p>Peerloop can read these repositories through the GitHub App:</p>
 <ul>{"".join(rows)}</ul>
-<p class="muted">Missing a repository? Press <strong>Manage repositories</strong> (new tab), choose <strong>All repositories</strong>
-(then new repositories are included too) or add the repository, press Save on GitHub, then come back to this tab and press Continue.
-For an organization or another person's repository, its owner has to install the App.</p>
-{add_link}
-<form method="post" action="/oauth/github/continue">
-<input type="hidden" name="state" value="{escape(state, quote=True)}"><input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">
-<button class="primary" name="action" value="continue">Continue to your coding tool</button>
-<button name="action" value="deny">Cancel</button>
+<p>This list comes from GitHub. Peerloop does not store your choice: what you pick on GitHub's page counts, but only after you press <strong>Save</strong> there.</p>
+{result}
+<form method="post" action="/oauth/github/continue">{hidden}
+<button class="default" name="action" value="refresh" tabindex="-1" aria-hidden="true">Refresh</button>
+<h2>Is your repository in the list?</h2>
+<div class="row"><button class="primary" name="action" value="continue">Yes, continue to your coding tool</button></div>
+<h2>No, it is under this GitHub account</h2>
+<ol>
+<li>Press <strong>Choose repositories on GitHub</strong> in the list above (new tab). Choose <strong>All repositories</strong>
+(new repositories are then included too) or add the repository, and press <strong>Save</strong>.</li>
+<li>Come back to this tab, type the repository below and press <strong>Check</strong> (or press <strong>Refresh list</strong>).</li>
+<li>When you see the green tick, press <strong>Yes, continue</strong>.</li>
+</ol>
+<div class="row"><input type="text" name="repo" value="{typed}" placeholder="owner/name or GitHub address" autocomplete="off">
+<button name="action" value="refresh">Check / Refresh list</button></div>
+<h2>No, it belongs to another GitHub account or organization</h2>
+<p class="muted">Sign in again with that account (if GitHub does not offer the choice, sign out of GitHub in another tab first),
+choose the repositories there and come back. For an organization or another person's repository, its owner has to install the
+App.{add_link}</p>
+<div class="row"><button name="action" value="switch">Sign in with a different GitHub account</button>
+<button name="action" value="deny">Cancel</button></div>
 </form></main></body></html>"""
 
 
@@ -633,7 +687,7 @@ async def _callback(request: Request, platform: str):
             csrf = security.new_token()
             activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
                           outcome="shown_repositories")
-            page = HTMLResponse(_repositories_page(installations, state, csrf), headers=PAGE_HEADERS)
+            page = HTMLResponse(_repositories_page(installations, state, csrf, login), headers=PAGE_HEADERS)
             page.set_cookie(CSRF_COOKIE, csrf, max_age=600, **_cookie_options())
             return page
         response = RedirectResponse(OAUTH.complete_github_authorization(pending, subject))
@@ -864,7 +918,8 @@ async def github_installed(request: Request):
 
 
 async def github_continue(request: Request):
-    """The button of the repositories page: send the connection back to the coding tool (or cancel it)."""
+    """The buttons of the repositories page: continue to the coding tool, cancel, refresh the list (optionally checking one
+    repository), or sign in with another GitHub account."""
     origin = request.headers.get("origin")
     if origin and origin.rstrip("/") != PUBLIC_ORIGIN:
         activity.emit("github_continue", logging.WARNING, outcome="wrong_origin")
@@ -874,7 +929,27 @@ async def github_continue(request: Request):
     if not security.same(csrf, request.cookies.get(CSRF_COOKIE, "")) or not _flow_started_here(request, state):
         activity.emit("github_continue", logging.WARNING, outcome="csrf_or_browser_mismatch")
         return _text("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
-    pending = STORE.pop_pending(state, int(time.time())) if state else None
+    now = int(time.time())
+    if action in {"refresh", "switch"}:
+        pending = STORE.pop_pending(state, now) if state else None  # put back below: this only extends the time
+        if not pending or not pending.get("subject"):
+            activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")
+            return _text(EXPIRED, 400)
+        STORE.put_pending(state, pending, now + 600)  # more time to use GitHub's page
+        if action == "switch":
+            activity.emit("github_continue", client=pending.get("client_id"), outcome="switch_account")
+            return RedirectResponse(OAUTH.github_authorize_url(state, switch=True), status_code=303)
+        connection = await asyncio.to_thread(STORE.get_github_connection, str(pending["subject"]))
+        installations = await _installations_overview(connection["access_token"]) if connection else None
+        if not connection or installations is None:
+            return _text("Could not read your repositories from GitHub just now. Wait a moment and press Back, or reconnect "
+                         "Peerloop MCP in your coding tool.", 502)
+        typed = str(form.get("repo", "")).strip()
+        check = await _check_repository(connection["access_token"], typed) if typed else None
+        activity.emit("github_continue", client=pending.get("client_id"), outcome="refreshed",
+                      checked=None if check is None else check["ok"])
+        return HTMLResponse(_repositories_page(installations, state, csrf, connection["login"], check), headers=PAGE_HEADERS)
+    pending = STORE.pop_pending(state, now) if state else None
     if not pending or not pending.get("subject") or action not in {"continue", "deny"}:
         activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")
         return _text(EXPIRED, 400)

@@ -328,6 +328,73 @@ class ConsentFlowTests(unittest.TestCase):
         self.assertIn(post().status_code, {400, 403}, "the request is spent: the same page cannot be used twice")
         server.STORE.delete_github_connection("4444")
 
+    def test_repositories_page_names_the_account_refreshes_checks_a_repository_and_can_switch_account(self):
+        state, csrf, _ = self.open_consent()
+        self.assertEqual(self.post(state, csrf, "start").status_code, 303)
+
+        async def fake_exchange(code, callback_url):
+            return ("4545", "ndkien10916", "gho_r", "ghr_r", int(time.time()) + 3600)
+
+        listing = {"now": [{"account": "ndkien10916", "repository_selection": "selected", "repositories": ["ndkien10916/real-estate-api"],
+                            "manage_url": "https://github.com/settings/installations/9"}]}
+
+        async def overview(_token):
+            return listing["now"]
+
+        readable = {"ndkien10916/real-estate-front-site": False}
+
+        class FakeClient:
+            def __init__(self, token):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get_repository(self, owner, repo):
+                if not readable.get(f"{owner}/{repo}"):
+                    error = server.GitHubAPIError("not found")
+                    error.status = 404
+                    raise error
+                return {}
+
+        with mock.patch.object(server, "exchange_github_code", fake_exchange),                 mock.patch.object(server, "_installations_overview", overview),                 mock.patch.object(server, "GitHubClient", FakeClient):
+            page = self.http.get("/oauth/github/callback", params={"state": state, "code": "c"}, follow_redirects=False)
+            self.assertIn("ndkien10916</strong>", page.text.split("<ul>")[0], "the signed-in account is named in the title")
+            self.assertIn("Choose repositories on GitHub", page.text)
+            new_csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+            send = lambda action, **extra: self.http.post(
+                "/oauth/github/continue", data={"state": state, "csrf": new_csrf, "action": action, **extra}, follow_redirects=False)
+
+            missing = send("refresh", repo="https://github.com/ndkien10916/real-estate-front-site")
+            self.assertEqual(missing.status_code, 200)
+            self.assertIn("cannot read", missing.text)
+            self.assertIn('value="ndkien10916/real-estate-front-site"', missing.text, "what the user typed stays in the box")
+
+            readable["ndkien10916/real-estate-front-site"] = True  # the user pressed Save on GitHub
+            listing["now"] = [{"account": "ndkien10916", "repository_selection": "all", "repositories": []}]
+            found = send("refresh", repo="ndkien10916/real-estate-front-site")
+            self.assertEqual(found.status_code, 200, "the page can be refreshed any number of times")
+            self.assertIn("✔", found.text)
+            self.assertIn("all repositories", found.text)
+
+            bad = send("refresh", repo="not a repo!!<script>")
+            self.assertNotIn("<script>", bad.text)
+            self.assertIn("owner/name", bad.text)
+
+            switched = send("switch")
+            self.assertEqual(switched.status_code, 303)
+            self.assertIn("prompt=select_account", switched.headers["location"])
+            self.assertEqual(send("refresh").status_code, 200, "still not spent by refresh or switch")
+
+            done = send("continue")
+        self.assertEqual(done.status_code, 303)
+        self.assertIn("code=", done.headers["location"])
+        self.assertIn(send("continue").status_code, {400, 403})
+        server.STORE.delete_github_connection("4545")
+
     def test_an_install_started_on_github_directly_ends_on_a_friendly_page(self):
         done = self.http.get("/oauth/github/installed", params={"installation_id": "1", "setup_action": "install"}, follow_redirects=False)
         self.assertEqual(done.status_code, 200)
