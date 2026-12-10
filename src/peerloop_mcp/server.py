@@ -669,11 +669,12 @@ def _switch_page(platform: str, state: str, csrf: str, post_to: str, go_action: 
 <ol class="steps">
 <li><strong>Step 1.</strong> Press <strong>Sign out of {name}</strong> (opens a new tab). When {name} shows its sign-in page you can sign in
 there with the other account, or leave it.{sso}</li>
-<li><strong>Step 2.</strong> Come back to this tab and press <strong>I have signed out, continue</strong>. {name} asks you to sign in with the
-account you want, then returns here and Peerloop shows which account is signed in.</li>
+<li><strong>Step 2.</strong> Come back to this tab and press <strong>Continue to {name}</strong>, whether you only signed out or already
+signed in with the other account. {name} may ask you to sign in or to approve Peerloop, then returns here and Peerloop shows which account
+is signed in.</li>
 </ol>
 <form method="post" action="{post_to}">{hidden}
-<div class="actions">{link}<button class="primary" name="action" value="{go_action}">Step 2: I have signed out, continue</button></div>
+<div class="actions">{link}<button class="primary" name="action" value="{go_action}">Step 2: Continue to {name}</button></div>
 <div class="actions"><button class="quiet danger" name="action" value="deny">Cancel</button></div>
 </form>"""
     return pages.page(f"Use another {name} account", body)
