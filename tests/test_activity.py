@@ -19,7 +19,7 @@ import support  # noqa: F401  (sets the environment: it must come before the ser
 
 from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 
-from peerloop_mcp import activity, server  # noqa: E402
+from peerloop_mcp import activity, security, server  # noqa: E402
 from peerloop_mcp.github_api import GitHubAPIError, GitHubClient  # noqa: E402
 
 
@@ -145,6 +145,43 @@ class SetupTests(unittest.TestCase):
                     handler.close()
             logger.propagate, logger._peerloop_ready = before[1], before[3]  # type: ignore[attr-defined]
             logger.setLevel(before[2])
+
+
+class RequestLogTests(unittest.TestCase):
+    def get(self, path="/.well-known/oauth-authorization-server", **headers):
+        from starlette.testclient import TestClient
+
+        http = TestClient(server.build_app(), base_url="http://localhost:8000")
+        with self.assertLogs("peerloop", "INFO") as logs:
+            response = http.get(path, headers=headers)
+        return response, chr(10).join(logs.output)
+
+    def test_a_request_logs_address_proxy_headers_agent_path_status_and_time(self):
+        _, text = self.get(**{"CF-Connecting-IP": "203.0.113.7", "CF-IPCountry": "VN", "X-Forwarded-For": "203.0.113.7",
+                              "User-Agent": "claude-code/2.1"})
+        for part in ("event=request", "method=GET", "path=/.well-known/oauth-authorization-server", "status=200", "ms=",
+                     "ip=testclient", "cf_ip=203.0.113.7", "country=VN", "xff=203.0.113.7", "ua=claude-code/2.1"):
+            self.assertIn(part, text)
+
+    def test_the_query_the_authorization_header_and_cookies_are_never_logged(self):
+        _, text = self.get("/oauth/github/callback?code=SECRETCODE&state=SECRETSTATE", Authorization="Bearer SECRETTOKEN",
+                           Cookie="session=SECRETCOOKIE", Referer="https://github.com/login?code=SECRETREFERER#frag")
+        for secret in ("SECRETCODE", "SECRETSTATE", "SECRETTOKEN", "SECRETCOOKIE", "SECRETREFERER", "frag"):
+            self.assertNotIn(secret, text)
+        self.assertIn("referer=https://github.com/login", text)
+
+    def test_a_4xx_answer_is_logged_as_a_warning(self):
+        _, text = self.get("/nothing-here")
+        self.assertIn("WARNING:peerloop.events:event=request", text)
+        self.assertIn("status=404", text)
+
+    def test_it_can_be_switched_off(self):
+        from starlette.testclient import TestClient
+
+        with mock.patch.dict(os.environ, {"PEERLOOP_LOG_REQUESTS": "off"}):
+            http = TestClient(server.build_app(), base_url="http://localhost:8000")
+        with self.assertNoLogs("peerloop", "INFO"):
+            http.get("/nothing-here")
 
 
 if __name__ == "__main__":

@@ -118,7 +118,7 @@ peerloop.example.com {
   sqlite3 /var/lib/peerloop/peerloop.sqlite3 ".backup '/var/backups/peerloop/peerloop-$(date +%F).sqlite3'"
   ```
   from a daily cron, encrypt the copy (for example with `age` or `gpg`), keep it on another machine, and delete old copies. Test a restore once. The copy is useless without the key, which is stored elsewhere.
-- **Find a bug:** `journalctl -u peerloop-mcp | grep event=` (or `grep` the file named by `PEERLOOP_LOG_FILE`). Follow one person with their `user=` hash, one coding tool with its `client=` id; `outcome=` says why a step failed. The fields are listed in the README ("Activity log").
+- **Find a bug:** `journalctl -u peerloop-mcp | grep event=` (or `grep` the file named by `PEERLOOP_LOG_FILE`). Where a request came from: `grep event=request` (`ip=`, `country=`, `ua=`; with Cloudflare check that `ip=` equals `cf_ip=`). Follow one person with their `user=` hash, one coding tool with its `client=` id; `outcome=` says why a step failed. The fields are listed in the README ("Activity log").
 - **Watch:** the service log (errors, 429s), the free disk space, the age of the certificate, and the size of `peerloop.sqlite3`.
 
 ## 5. Cloudflare: optional

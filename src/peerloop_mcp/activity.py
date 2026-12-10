@@ -5,6 +5,7 @@
 Rules (the service keeps other people's code and tokens):
 - never a token, an OAuth code, a `state`, a secret, a file's content or a repository / owner / path name;
 - the user is a short hash of the subject (`user=3fa9c1d2`), enough to follow one person, not to name them;
+- the one personal datum on purpose: the IP address of each request (`event=request`, see security.RequestLogMiddleware), to see where requests come from;
 - a client id is public and is logged (the usual cause of "Client ID not found" is visible only with it).
 
 The lines go to stderr (the service log of systemd / the console) and, when `PEERLOOP_LOG_FILE` names a file, also to that

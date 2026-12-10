@@ -1081,6 +1081,8 @@ def build_app(rate_rules: list[security.Rule] | None = None) -> Starlette:
     ], lifespan=lifespan)
     if rate_rules is not None or os.getenv("PEERLOOP_RATE_LIMIT", "on").lower() not in {"off", "0", "false"}:
         app.add_middleware(security.RateLimitMiddleware, rules=rate_rules)
+    if security.log_requests_enabled():
+        app.add_middleware(security.RequestLogMiddleware)  # added last = outermost: it also sees the 429s of the rate limit
     return app
 
 
@@ -1091,11 +1093,16 @@ def main() -> None:
         raise RuntimeError("Non-local deployments must set PEERLOOP_PUBLIC_URL to an HTTPS origin.")
     security.quiet_client_logs()
     activity.setup()
-    activity.emit("start", host=host, port=port, public_url=PUBLIC_URL, platforms=",".join(platforms.enabled()))
+    activity.emit("start", host=host, port=port, public_url=PUBLIC_URL, platforms=",".join(platforms.enabled()),
+                  log_file=os.getenv("PEERLOOP_LOG_FILE", "").strip() or "off",
+                  log_requests="on" if security.log_requests_enabled() else "off",
+                  forwarded_allow_ips=os.getenv("PEERLOOP_FORWARDED_ALLOW_IPS", "127.0.0.1"))
     uvicorn.run(
         build_app(), host=host, port=port, log_config=security.uvicorn_log_config(),
         # Behind a reverse proxy the client address (the key of the rate limits) is in X-Forwarded-For: name the proxy.
         proxy_headers=True, forwarded_allow_ips=os.getenv("PEERLOOP_FORWARDED_ALLOW_IPS", "127.0.0.1"),
+        # event=request (RequestLogMiddleware) replaces uvicorn's access line: same facts, and it also reaches PEERLOOP_LOG_FILE.
+        access_log=not security.log_requests_enabled(),
     )
 
 

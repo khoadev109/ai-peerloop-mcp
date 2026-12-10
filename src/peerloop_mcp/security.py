@@ -3,6 +3,7 @@
 * `redirect_uri_problem`   which redirect addresses a client may register (an allowlist, not a blocklist).
 * `RateLimitMiddleware`    per-IP request limits on the OAuth and MCP routes, plus a size cap on registration bodies.
 * `RedactQueryFilter`      keeps `?code=...&state=...` out of the access log.
+* `RequestLogMiddleware`   one `event=request` line per HTTP request: who (address, proxy headers, user agent) asked for what.
 * `new_token` / `same`     the CSRF token of the consent page.
 """
 
@@ -21,6 +22,8 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from starlette.responses import JSONResponse, PlainTextResponse
+
+from peerloop_mcp import activity
 
 # ---------------------------------------------------------------- redirect addresses
 
@@ -276,3 +279,59 @@ def quiet_client_logs() -> None:
     asyncio_log = logging.getLogger("asyncio")
     if not any(isinstance(f, DropClientHangups) for f in asyncio_log.filters):
         asyncio_log.addFilter(DropClientHangups())
+
+
+class RequestLogMiddleware:
+    """One `event=request` line per HTTP request, written when the response is finished (a streamed /mcp call: when it ends):
+
+        event=request ip=203.0.113.7 country=VN method=POST path=/mcp status=200 ms=412 ua=claude-code/2.1 ...
+
+    Where the request came from: `ip` is the address the service trusts (uvicorn already looked behind the proxy named by
+    PEERLOOP_FORWARDED_ALLOW_IPS); `cf_ip` and `xff` are the raw proxy headers, for checking that set-up; `country` is
+    Cloudflare's. Never logged: the query string (OAuth codes), the Authorization header, cookies, a body.
+    Switch off with PEERLOOP_LOG_REQUESTS=off. Pure ASGI, so a streamed response is not buffered."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    @staticmethod
+    def fields(scope) -> dict[str, object]:
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        client = scope.get("client") or (None, 0)
+        return {
+            "ip": client[0], "port": client[1] or None,
+            "country": headers.get("cf-ipcountry"), "cf_ip": headers.get("cf-connecting-ip"),
+            "xff": headers.get("x-forwarded-for"), "host": headers.get("host"),
+            "ua": headers.get("user-agent"), "origin": headers.get("origin"), "referer": _no_query(headers.get("referer")),
+        }
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = time.monotonic()
+        status = 0
+
+        async def send_logged(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            return await self.app(scope, receive, send_logged)
+        except BaseException:
+            status = status or 500
+            raise
+        finally:
+            level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.INFO
+            activity.emit("request", level, method=scope["method"], path=scope["path"], status=status or "none",
+                          ms=round((time.monotonic() - started) * 1000), **self.fields(scope))
+
+
+def _no_query(url: str | None) -> str | None:
+    """A Referer can carry `?code=...`: keep the part before the query and the fragment only."""
+    return url.split("?", 1)[0].split("#", 1)[0] if url else url
+
+
+def log_requests_enabled() -> bool:
+    return os.getenv("PEERLOOP_LOG_REQUESTS", "on").strip().lower() not in {"off", "0", "false", "no"}
