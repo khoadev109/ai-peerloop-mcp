@@ -582,21 +582,30 @@ class SignInTests(unittest.TestCase):
         github = parse_qs(urlsplit(self.post(state, csrf, "switch").headers["location"]).query)
         self.assertEqual(github["prompt"], ["select_account"])
         state, csrf, _ = self.open_consent()
-        gitlab = parse_qs(urlsplit(self.post(state, csrf, "switch_gitlab").headers["location"]).query)
+        steps = self.post(state, csrf, "switch_gitlab")
+        self.assertEqual(steps.status_code, 200, "GitLab: first the two steps, no redirect yet")
+        self.assertIn("Step 1", steps.text)
+        self.assertIn('href="https://gitlab.com/users/sign_out" target="_blank" rel="noopener noreferrer"', steps.text)
+        self.assertIn('name="action" value="go_gitlab"', steps.text)
+        gitlab = parse_qs(urlsplit(self.post(state, csrf, "go_gitlab").headers["location"]).query)
         self.assertEqual((gitlab["prompt"], gitlab["scope"]), (["login"], ["read_api"]))
         for action in ("start", "start_gitlab"):
             state, csrf, _ = self.open_consent()
             plain = parse_qs(urlsplit(self.post(state, csrf, action).headers["location"]).query)
             self.assertNotIn("prompt", plain, "the normal button keeps the signed-in account")
 
-    def test_the_bitbucket_page_links_to_its_sign_out_page_and_has_no_switch_action(self):
+    def test_bitbucket_shows_the_two_steps_with_its_sign_out_page(self):
         state, csrf, page = self.open_consent()
-        self.assertIn('href="https://bitbucket.org/account/signout/" target="_blank" rel="noopener noreferrer"', page.text)
         self.assertIn("Bitbucket: Use a different account", page.text)
-        self.assertIn("id.atlassian.com", page.text)
-        self.assertEqual(self.post(state, csrf, "switch_bitbucket").status_code, 400)
+        steps = self.post(state, csrf, "switch_bitbucket")
+        self.assertEqual(steps.status_code, 200)
+        self.assertIn('href="https://bitbucket.org/account/signout/" target="_blank" rel="noopener noreferrer"', steps.text)
+        self.assertIn("id.atlassian.com", steps.text)
+        self.assertIn('name="action" value="go_bitbucket"', steps.text)
         self.assertEqual(self.http.post("/oauth/gitlab/consent", data={"state": state, "csrf": csrf, "action": "switch"},
                                         follow_redirects=False).status_code, 400, "GitHub's switch is not offered on the GitLab page")
+        target = urlsplit(self.post(state, csrf, "go_bitbucket").headers["location"])
+        self.assertEqual((target.netloc, target.path), ("bitbucket.org", "/site/oauth2/authorize"))
 
     def test_bitbucket_sign_in_starts_on_bitbucket(self):
         state, csrf, _ = self.open_consent()
@@ -630,7 +639,10 @@ class SignInTests(unittest.TestCase):
             new_csrf = re.search(r'name="csrf" value="([^"]+)"', back.text).group(1)
             answer = lambda choice: self.http.post("/oauth/github/continue", data={"state": state, "csrf": new_csrf, "action": choice},
                                                    follow_redirects=False)
-            switched = answer("switch")  # the user wants another account: back to the platform, request still alive
+            steps = answer("switch")  # the user wants another account: first the two steps, request still alive
+            self.assertEqual(steps.status_code, 200)
+            self.assertIn("Step 1", steps.text)
+            switched = answer("switch_go")  # then back to the platform
             self.assertEqual(switched.status_code, 303)
             self.assertEqual(urlsplit(switched.headers["location"]).netloc, "gitlab.com" if "gitlab" in path else "bitbucket.org")
             self.assertEqual(answer("refresh").status_code, 400, "only the GitHub page has a list to refresh")
@@ -667,7 +679,7 @@ class SignInTests(unittest.TestCase):
         # and the user can start again, with another account this time
         import re
         fresh_csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
-        again = self.http.post(target.path, data={"state": state, "csrf": fresh_csrf, "action": "switch_gitlab"}, follow_redirects=False)
+        again = self.http.post(target.path, data={"state": state, "csrf": fresh_csrf, "action": "go_gitlab"}, follow_redirects=False)
         self.assertEqual(again.status_code, 303, again.text)
         self.assertEqual(parse_qs(urlsplit(again.headers["location"]).query)["prompt"], ["login"])
 
