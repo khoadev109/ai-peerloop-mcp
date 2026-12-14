@@ -638,39 +638,33 @@ def _account_page(platform: str, login: str, state: str, csrf: str) -> str:
     name = escape(platforms.label(platform))
     hidden = (f'<input type="hidden" name="state" value="{escape(state, quote=True)}">'
               f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">')
-    body = f"""<h1>Signed in to {name} <span class="pill">{escape(login)}</span></h1>
-<p class="lead">Peerloop will read the repositories this {name} account can read, read-only.</p>
-{pages.alert("info", f"Check that <strong>{escape(login)}</strong> is the account that owns the repositories you want to review. "
+    who = escape(login)
+    body = f"""<h1>Signed in to {name} as <span class="pill">{who}</span></h1>
+<p class="lead">Peerloop will read the repositories the {name} account <strong>{who}</strong> can read, read-only.</p>
+{pages.alert("warn", f"Is <strong>{who}</strong> the account that owns the repositories you want to review? "
+                     f"If you did not sign out of {name} in the previous step, this may still be your old account. "
                      "Peerloop links this one account to your coding tool.")}
 <form method="post" action="/oauth/github/continue">{hidden}
 <h2>This is the right account</h2>
-<div class="actions"><button class="primary" name="action" value="continue">Yes, continue to your coding tool</button></div>
+<div class="actions"><button class="primary" name="action" value="continue">Yes, continue as {who}</button></div>
 <h2>Another account</h2>
-<p class="muted small">{name} keeps the account that is signed in in this browser. The next page shows two short steps to use another one.</p>
+<p class="muted small">{name} keeps the account that is signed in in this browser. The next page shows how to sign out of it, or sign in with another one, and then continue.</p>
 <div class="actions"><button name="action" value="switch">Sign in with a different {name} account</button></div>
 <div class="actions"><button class="quiet danger" name="action" value="deny">Cancel</button></div>
 </form>"""
     return pages.page(f"Signed in to {name}", body)
 
 
-def _switch_page(platform: str, state: str, csrf: str, post_to: str, next_action: str, go_action: str, step: int = 1) -> str:
-    """GitLab and Bitbucket have no 'sign in again' option, so using another account takes two steps, shown ONE AT A TIME:
-    step 1 (sign out of the code host in a new tab, then 'I have signed out'), then step 2 (continue to the code host).
-    `next_action` is what the step-1 button posts to reach step 2, `go_action` what the step-2 button posts."""
+def _switch_page(platform: str, state: str, csrf: str, post_to: str, go_action: str) -> str:
+    """GitLab and Bitbucket have no 'sign in again' option, so using another account needs the user to sign out of (or sign in
+    to) the code host in a new tab first. One page: the link to do that, then the Continue button (`go_action`). The page cannot
+    know what happened in the other tab (another origin), so Continue is the same button whatever the user did; the page that
+    follows names the account that is signed in, and offers to switch again."""
     name = escape(platforms.label(platform))
     signout = _signout_url(platform)
     hidden = (f'<input type="hidden" name="state" value="{escape(state, quote=True)}">'
               f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">')
     cancel = '<div class="actions"><button class="quiet danger" name="action" value="deny">Cancel</button></div>'
-    if step == 2:
-        body = f"""<h1>Step 2 of 2: continue to {name}</h1>
-<p class="lead">Press <strong>Continue to {name}</strong>. {name} may ask you to sign in or to approve Peerloop, then returns here and
-Peerloop shows which account is signed in. If it is not the one you want, you can switch again.</p>
-<form method="post" action="{post_to}">{hidden}
-<div class="actions"><button class="primary" name="action" value="{go_action}">Continue to {name}</button></div>
-{cancel}
-</form>"""
-        return pages.page(f"Use another {name} account", body)
     if platform == platforms.GITLAB:
         how = (f"Press <strong>Open {name}</strong> (new tab), click your avatar at the top right and choose <strong>Sign out</strong>. "
                "On the sign-in page you can sign in there with the other account, or leave it.")
@@ -683,13 +677,16 @@ Peerloop shows which account is signed in. If it is not the one you want, you ca
     label = f"Open {name} (new tab)" if platform == platforms.GITLAB else f"Sign out of {name} (new tab)"
     link = (f'<div class="actions"><a class="btn" href="{escape(signout, quote=True)}" target="_blank" rel="noopener noreferrer">'
             f"{label}</a></div>" if signout else "")
-    body = f"""<h1>Step 1 of 2: sign out of {name}</h1>
-<p class="lead">{name} keeps the account that is signed in in this browser and has no option to ask for another one, so switch it in two steps.</p>
+    body = f"""<h1>Use another {name} account</h1>
+<p class="lead">{name} keeps the account that is signed in in this browser and has no option to ask for another one, so switch it there first.</p>
+<h2>1. Switch the account on {name}</h2>
 <p>{how}</p>
 {link}
-<p>When you are done, come back to this tab and press <strong>I have signed out</strong>.</p>
+<h2>2. Come back to this tab and continue</h2>
+<p>Press <strong>Continue to {name}</strong> once you have signed out, or signed in with the other account. {name} may ask you to sign in
+or to approve Peerloop, then returns here and Peerloop shows which account is signed in. If it is not the one you want, you can switch again.</p>
 <form method="post" action="{post_to}">{hidden}
-<div class="actions"><button class="primary" name="action" value="{next_action}">I have signed out</button></div>
+<div class="actions"><button class="primary" name="action" value="{go_action}">Continue to {name}</button></div>
 {cancel}
 </form>"""
     return pages.page(f"Use another {name} account", body)
@@ -826,7 +823,7 @@ def _consent_page(pending: dict, state: str, csrf: str, only: str | None = None,
     if platforms.BITBUCKET in on:
         permissions += ["<li><strong>Bitbucket</strong> (read-only): account, repositories, pull requests, issues and pipelines.</li>"]
         groups.append(("Bitbucket", [f'<button{primary} name="action" value="start_bitbucket">Continue with Bitbucket</button>',
-                    # Bitbucket documents no "sign in again" parameter: the button opens the two-step page (sign out, continue).
+                    # Bitbucket documents no "sign in again" parameter: the button opens the switch page (sign out in a new tab, then Continue).
                     '<button name="action" value="switch_bitbucket">Bitbucket: Use a different account</button>']))
     host = escape(platforms.label(only)) if only else "your code host"
     if not groups:
@@ -843,8 +840,8 @@ def _consent_page(pending: dict, state: str, csrf: str, only: str | None = None,
                 "GitHub shows the exact permissions and repository selection before you approve. "
                 "GitLab and Bitbucket show their own approval page.")
     note += (" The account that is signed in to " + (host if only else "the code host") + " in this browser is the one that gets linked."
-             " To use another account, press 'Use a different account' (you then get two short steps: sign out of the "
-             "code host, then continue), or open this page in a private window.")
+             " To use another account, press 'Use a different account' (you then get one page: sign out of the "
+             "code host in a new tab, then press Continue), or open this page in a private window.")
     note += (" Your coding tool waits only a few minutes (about 5) for this sign-in. If the browser ends on a 'localhost ... refused to "
              "connect' page, the tool has stopped waiting: start the sign-in again from the tool and use the new tab.")
     choose = "" if only else "Choose ONE platform for this connection."
@@ -935,19 +932,18 @@ async def consent_submit(request: Request):
     if _consent_redirect(pending, state, page):
         activity.emit("consent_submit", logging.WARNING, platform=page, client=pending.get("client_id"), outcome="wrong_platform_page")
         return _notice("This page is for another code host than the one this connection was made for.", 400)
-    allowed = {"deny"} | {"choose": {"install", "start", "switch", "start_gitlab", "switch_gitlab", "go_gitlab", "next_gitlab",
-                                      "start_bitbucket", "switch_bitbucket", "go_bitbucket", "next_bitbucket"},
+    allowed = {"deny"} | {"choose": {"install", "start", "switch", "start_gitlab", "switch_gitlab", "go_gitlab",
+                                      "start_bitbucket", "switch_bitbucket", "go_bitbucket"},
                           platforms.GITHUB: {"install", "start", "switch"},
-                          platforms.GITLAB: {"start_gitlab", "switch_gitlab", "go_gitlab", "next_gitlab"},
-                          platforms.BITBUCKET: {"start_bitbucket", "switch_bitbucket", "go_bitbucket", "next_bitbucket"}}[page]
+                          platforms.GITLAB: {"start_gitlab", "switch_gitlab", "go_gitlab"},
+                          platforms.BITBUCKET: {"start_bitbucket", "switch_bitbucket", "go_bitbucket"}}[page]
     activity.emit("consent_submit", platform=page, client=pending.get("client_id"), action=action,
                   outcome="allowed" if action in allowed else "unknown_action")
     if action not in allowed:
         return _notice("Unknown choice, or that platform is not set up on this service.", 400)
-    if action in {"switch_gitlab", "switch_bitbucket", "next_gitlab", "next_bitbucket"} and platforms.configured(action.split("_", 1)[1]):
-        other = action.split("_", 1)[1]  # no redirect yet: step 1, then step 2, one page each (the CSRF cookie stays valid)
-        return HTMLResponse(_switch_page(other, state, csrf, f"/oauth/{page}/consent", f"next_{other}", f"go_{other}",
-                                         step=2 if action.startswith("next") else 1), headers=PAGE_HEADERS)
+    if action in {"switch_gitlab", "switch_bitbucket"} and platforms.configured(action.split("_", 1)[1]):
+        other = action.split("_", 1)[1]  # no redirect yet: the switch page first (the CSRF cookie stays valid)
+        return HTMLResponse(_switch_page(other, state, csrf, f"/oauth/{page}/consent", f"go_{other}"), headers=PAGE_HEADERS)
     if action == "deny":
         STORE.pop_pending(state, int(time.time()))
         target = OAUTH.complete_github_authorization_error(pending, "access_denied")
@@ -1002,23 +998,22 @@ async def github_continue(request: Request):
         activity.emit("github_continue", logging.WARNING, outcome="csrf_or_browser_mismatch")
         return _notice("This page expired or was opened in another browser. Reconnect Peerloop MCP in your coding tool.", 403)
     now = int(time.time())
-    if action in {"refresh", "switch", "switch_next", "switch_go"}:
+    if action in {"refresh", "switch", "switch_go"}:
         pending = STORE.pop_pending(state, now) if state else None  # put back below: this only extends the time
         if not pending or not pending.get("subject"):
             activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")
             return _notice(EXPIRED, 400)
         STORE.put_pending(state, pending, now + 600)  # more time to use the page
         platform = platforms.platform_of(str(pending["subject"]))
-        if action in {"switch", "switch_next", "switch_go"}:
+        if action in {"switch", "switch_go"}:
             if platform == platforms.GITHUB:
                 if action != "switch":
                     return _notice("Unknown choice.", 400)
                 activity.emit("github_continue", client=pending.get("client_id"), platform=platform, outcome="switch_account")
                 return RedirectResponse(OAUTH.github_authorize_url(state, switch=True), status_code=303)
-            if action in {"switch", "switch_next"}:  # GitLab / Bitbucket: the two steps first, one page each
-                activity.emit("github_continue", client=pending.get("client_id"), platform=platform, outcome="switch_steps", step=2 if action == "switch_next" else 1)
-                return HTMLResponse(_switch_page(platform, state, csrf, "/oauth/github/continue", "switch_next", "switch_go",
-                                                 step=2 if action == "switch_next" else 1), headers=PAGE_HEADERS)
+            if action == "switch":  # GitLab / Bitbucket: the switch page first
+                activity.emit("github_continue", client=pending.get("client_id"), platform=platform, outcome="switch_page")
+                return HTMLResponse(_switch_page(platform, state, csrf, "/oauth/github/continue", "switch_go"), headers=PAGE_HEADERS)
             activity.emit("github_continue", client=pending.get("client_id"), platform=platform, outcome="switch_account")
             return RedirectResponse(platforms.authorize_url(platform, state, f"{PUBLIC_URL}/oauth/{platform}/callback", switch=True),
                                     status_code=303)
