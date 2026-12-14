@@ -139,7 +139,7 @@ class ConsentFlowTests(unittest.TestCase):
 
     def test_the_consent_page_says_who_asks_and_where_the_answer_goes(self):
         _, _, page = self.open_consent("Claude Code")
-        for text in ("Claude Code", LOCAL, "<dt>Access</dt><dd><code>read-only</code>", "Install app and choose repositories", "Already installed?",
+        for text in ("Claude Code", LOCAL, "<dt>Access</dt><dd><code>read-only</code>", "Continue with GitHub", "Use a different account",
                      "Cancel", "Contents", "Issues", "Checks"):
             self.assertIn(text, page.text)
         self.assertIn('method="post"', page.text)
@@ -384,7 +384,11 @@ class ConsentFlowTests(unittest.TestCase):
             self.assertNotIn("<script>", bad.text)
             self.assertIn("owner/name", bad.text)
 
-            switched = send("switch")
+            steps = send("switch")  # the one page first, request still alive
+            self.assertEqual(steps.status_code, 200)
+            self.assertIn("https://github.com/logout", steps.text)
+            self.assertIn('value="switch_go"', steps.text)
+            switched = send("switch_go")
             self.assertEqual(switched.status_code, 303)
             self.assertIn("prompt=select_account", switched.headers["location"])
             self.assertEqual(send("refresh").status_code, 200, "still not spent by refresh or switch")

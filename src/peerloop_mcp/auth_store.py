@@ -12,8 +12,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet
 
-
-PURGE_INTERVAL = 600  # seconds between sweeps of expired rows
+from peerloop_mcp import lifetimes
 
 
 class AuthStore:
@@ -101,7 +100,7 @@ class AuthStore:
             return db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
     def _maybe_purge(self) -> None:
-        if time.time() - self._last_purge >= PURGE_INTERVAL:
+        if time.time() - self._last_purge >= lifetimes.purge_interval_seconds():
             self.purge_expired()
 
     def _connect(self) -> sqlite3.Connection:

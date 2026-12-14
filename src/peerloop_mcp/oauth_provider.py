@@ -23,7 +23,7 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-from peerloop_mcp import activity, env, platforms
+from peerloop_mcp import activity, env, lifetimes, platforms
 from peerloop_mcp.auth_store import AuthStore
 from peerloop_mcp.security import redirect_uri_problem
 
@@ -98,7 +98,7 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
         hint = platforms.platform_from_resource(params.resource, self.public_url)
         if hint:
             payload["platform"] = hint  # the entry was made for this platform: it gets its own consent page
-        await asyncio.to_thread(self.store.put_pending, state, payload, int(time.time()) + 600)
+        await asyncio.to_thread(self.store.put_pending, state, payload, int(time.time()) + lifetimes.signin_seconds())
         activity.emit("oauth_authorize", client=str(client.client_id), client_name=payload["client_name"],
                       platform=hint or "choose", outcome="started")
         return f"{self.public_url}/oauth/{hint or 'choose'}/consent?state={state}"
@@ -242,7 +242,7 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
         auth_code = AuthorizationCode(
             code=code,
             scopes=pending["scopes"],
-            expires_at=time.time() + 300,
+            expires_at=time.time() + lifetimes.auth_code_seconds(),
             client_id=pending["client_id"],
             code_challenge=pending["code_challenge"],
             redirect_uri=pending["redirect_uri"],
@@ -275,18 +275,18 @@ class PeerloopOAuthProvider(OAuthAuthorizationServerProvider):
         refresh_value = secrets.token_urlsafe(40)
         access = AccessToken(
             token=access_value, client_id=client_id, scopes=scopes,
-            expires_at=now + 3600, resource=resource, subject=subject,
+            expires_at=now + lifetimes.access_token_seconds(), resource=resource, subject=subject,
         )
         refresh = RefreshToken(
             token=refresh_value, client_id=client_id, scopes=scopes,
-            expires_at=now + 60 * 60 * 24 * 30, resource=resource, subject=subject,
+            expires_at=now + lifetimes.refresh_token_seconds(), resource=resource, subject=subject,
         )
         self.store.put_oauth_token(access_value, "access", access.model_dump(mode="json"), family_id)
         self.store.put_oauth_token(refresh_value, "refresh", refresh.model_dump(mode="json"), family_id)
         return OAuthToken(
             access_token=access_value,
             token_type="Bearer",
-            expires_in=3600,
+            expires_in=lifetimes.access_token_seconds(),
             refresh_token=refresh_value,
             scope=" ".join(scopes),
         )

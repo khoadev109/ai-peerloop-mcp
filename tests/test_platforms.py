@@ -555,13 +555,13 @@ class SignInTests(unittest.TestCase):
 
     def test_the_page_offers_every_platform_that_is_set_up(self):
         _, _, page = self.open_consent()
-        for text in ("Continue with GitLab", "Continue with Bitbucket", "read_api", "Install app and choose repositories"):
+        for text in ("Continue with GitLab", "Continue with Bitbucket", "read_api", "Continue with GitHub"):
             self.assertIn(text, page.text)
         with mock.patch.dict(os.environ, {"GITLAB_CLIENT_ID": "", "BITBUCKET_CLIENT_SECRET": ""}):
             _, _, page = self.open_consent()
         self.assertNotIn("Continue with GitLab", page.text)
         self.assertNotIn("Continue with Bitbucket", page.text)
-        self.assertIn("Install app and choose repositories", page.text)
+        self.assertIn("Continue with GitHub", page.text)
 
     def test_gitlab_sign_in_starts_on_gitlab_with_a_read_only_scope(self):
         state, csrf, _ = self.open_consent()
@@ -579,7 +579,12 @@ class SignInTests(unittest.TestCase):
         state, csrf, page = self.open_consent()
         for text in ("GitHub: Use a different account", "GitLab: Use a different account", "private window"):
             self.assertIn(text, page.text)
-        github = parse_qs(urlsplit(self.post(state, csrf, "switch").headers["location"]).query)
+        steps = self.post(state, csrf, "switch")
+        self.assertEqual(steps.status_code, 200, "GitHub: first the one page, no redirect yet")
+        self.assertIn('href="https://github.com/logout" target="_blank" rel="noopener noreferrer"', steps.text)
+        self.assertIn('name="action" value="go_github"', steps.text)
+        self.assertIn("Continue to GitHub", steps.text)
+        github = parse_qs(urlsplit(self.post(state, csrf, "go_github").headers["location"]).query)
         self.assertEqual(github["prompt"], ["select_account"])
         state, csrf, _ = self.open_consent()
         steps = self.post(state, csrf, "switch_gitlab")
@@ -701,10 +706,18 @@ class SignInTests(unittest.TestCase):
         self.assertEqual(parse_qs(urlsplit(last.headers["location"]).query)["error"], ["access_denied"])
         self.assertIsNone(server.STORE.get_pending(state, int(time.time())), "the request is gone")
 
-    def test_the_github_page_offers_a_sign_out_link_next_to_the_account_switch(self):
+    def test_the_github_consent_page_has_one_main_button_and_no_separate_sign_out_link(self):
         _, _, page = self.open_consent()
-        self.assertIn('href="https://github.com/logout" target="_blank" rel="noopener noreferrer"', page.text)
-        self.assertIn("GitHub: Sign out first (new tab)", page.text)
+        self.assertIn("Continue with GitHub", page.text)
+        self.assertIn('name="action" value="start"', page.text, "the one button signs in first, then the callback detects the install")
+        for gone in ("Already installed?", "Sign out first", "github.com/logout"):
+            self.assertNotIn(gone, page.text)
+        state, csrf, _ = self.open_consent()
+        started = self.post(state, csrf, "start")
+        self.assertEqual(started.status_code, 303)
+        self.assertIn("login/oauth/authorize", started.headers["location"])
+        self.assertNotIn("installations/new", started.headers["location"],
+                         "no install page before the sign-in: it is offered after it, only when nothing is installed")
 
     def test_the_consent_page_warns_that_the_tool_stops_waiting_after_a_few_minutes(self):
         _, _, page = self.open_consent()
@@ -762,7 +775,7 @@ class PerPlatformEntryTests(unittest.TestCase):
     def test_the_sign_in_of_an_entry_goes_to_the_consent_page_of_its_platform(self):
         for platform, shown, hidden in (("bitbucket", "Continue with Bitbucket", ("GitHub", "GitLab")),
                                         ("gitlab", "Continue with GitLab", ("GitHub", "Bitbucket")),
-                                        ("github", "Install app and choose repositories", ("GitLab", "Bitbucket"))):
+                                        ("github", "Continue with GitHub", ("GitLab", "Bitbucket"))):
             location, page, _ = self.open_consent(platform)
             self.assertIn(f"/oauth/{platform}/consent?state=", location)
             self.assertIn(shown, page.text)
