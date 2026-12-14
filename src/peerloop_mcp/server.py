@@ -213,13 +213,25 @@ def _check_names(arguments: dict) -> None:
             raise ToolError(f"Input error: {name} must not contain a '.' or '..' part.")
 
 
-def _install_hint(exc: GitHubAPIError) -> str:
+def _install_hint(exc: GitHubAPIError, owner: object = None, login: str | None = None) -> str:
     """GitHub answers 404 for a private repository the App cannot see, so a 404 or 403 on GitHub nearly always means
     "the Peerloop GitHub App is not installed on the owner, or does not include this repository". Say what to do and give
-    the link, so the coding tool can show it to the user (a remote service cannot open the user's browser itself)."""
+    the link, so the coding tool can show it to the user (a remote service cannot open the user's browser itself).
+
+    `login` is the GitHub account this connection is linked to and `owner` the one the repository belongs to. When they
+    differ, installing the App on the owner is not enough: the connection (token) is still the other account, which does
+    not see that installation, so the user must switch account (disconnect, reconnect, 'Use a different account')."""
     link = OAUTH.github_install_link()
     if exc.label != "GitHub" or exc.status not in (403, 404) or not link:
         return ""
+    if login and isinstance(owner, str) and owner.strip() and owner.strip().lower() != login.lower():
+        return (f" This connection is linked to the GitHub account '{login}', but the repository belongs to '{owner}'. "
+                f"If '{owner}' is another account of the user, installing the App there is not enough: this connection "
+                f"would still be '{login}' and cannot see it. Tell the user to switch account: call the `disconnect` tool, "
+                f"reconnect Peerloop MCP, press 'Use a different account' on the consent page, sign in to GitHub as "
+                f"'{owner}' (a private window helps), and install the App on '{owner}' choosing this repository. "
+                f"If '{owner}' is an organization or another person and '{login}' is a member or collaborator, the owner "
+                f"must install the App for it (link: {link}) and include this repository, and then you try again.")
     return (" If this is a private repository, the Peerloop GitHub App is probably not installed on its owner or does not "
             f"include this repository. Show the user this link and ask them to open it: {link} . They pick the owner account "
             "and choose 'All repositories' (or this repository), save, and then you try again. If the owner is an organization "
@@ -248,7 +260,15 @@ def _tool(fn):
             raise
         except GitHubAPIError as exc:  # GitLabAPIError and BitbucketAPIError are subclasses
             done("platform_error", logging.WARNING, reason=str(exc))  # the message is written to be shown to the caller
-            raise ToolError(f"{exc.label} error: {exc}{_install_hint(exc)}") from exc
+            login = None
+            if subject:
+                try:
+                    connection = await asyncio.to_thread(STORE.get_github_connection, subject)
+                    login = connection["login"] if connection else None
+                except Exception:  # noqa: BLE001 - the account name is a help; a store problem must not hide the real error
+                    login = None
+            as_account = f" (account {login})" if login else ""  # the user sees which account the failed call used
+            raise ToolError(f"{exc.label} error{as_account}: {exc}{_install_hint(exc, kwargs.get('owner'), login)}") from exc
         except Exception as exc:  # noqa: BLE001 - a bug of the service: keep the traceback, then let the SDK answer
             done("exception", logging.ERROR, error=type(exc).__name__)
             logging.getLogger(f"{activity.LOGGER_NAME}.events").error("unexpected error in tool %s", fn.__name__, exc_info=True)
@@ -571,8 +591,20 @@ async def _check_repository(access_token: str, value: str) -> dict:
         return {"repo": f"{ref[0]}/{ref[1]}", "ok": None}
 
 
+def _facts(pending: dict | None, platform: str, login: str | None = None) -> str:
+    """WHO asks and WHICH account: the coding tool that opened the link (the name it registered with, so it is only as true as
+    the tool says; the address the result goes to is shown on the consent page) and the code host account. Before the sign-in
+    the account is not known to Peerloop, so the page says which one it will be; afterwards it is the name itself."""
+    tool = escape((pending or {}).get("client_name") or "An application that did not give a name")
+    name = escape(platforms.label(platform))
+    account = (f'<span class="pill">{escape(login)}</span>' if login else
+               f"the account signed in to {name} in this browser (named after you sign in)")
+    return (f'<dl class="facts"><div><dt>Coding tool</dt><dd>{tool}</dd></div>'
+            f"<div><dt>{name} account</dt><dd>{account}</dd></div></dl>")
+
+
 def _repositories_page(installations: list[dict], state: str, csrf: str, login: str | None = None,
-                       check: dict | None = None) -> str:
+                       check: dict | None = None, pending: dict | None = None) -> str:
     """Shown once after a GitHub sign-in when some installation reads only SELECTED repositories. It says WHICH GitHub
     account is signed in, what Peerloop can read, and the three ways out: continue, change the repositories on GitHub and
     refresh, or sign in with another account. `check` is the result of the "can you read this repository?" box."""
@@ -608,6 +640,7 @@ def _repositories_page(installations: list[dict], state: str, csrf: str, login: 
               f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">')
     body = f"""<h1>Signed in to GitHub{who}</h1>
 <p class="lead">Peerloop can read these repositories through the GitHub App.</p>
+{_facts(pending, platforms.GITHUB, login)}
 <ul class="repos">{"".join(rows)}</ul>
 {pages.alert("info", "This list comes from GitHub. Peerloop does not store your choice: what you pick on GitHub counts, but only after you press <strong>Save</strong> there.")}
 {result}
@@ -634,7 +667,7 @@ App.{add_link}</p>
     return pages.page("Repositories Peerloop can read", body)
 
 
-def _account_page(platform: str, login: str, state: str, csrf: str) -> str:
+def _account_page(platform: str, login: str, state: str, csrf: str, pending: dict | None = None) -> str:
     """Shown once after a GitLab or Bitbucket sign-in: WHICH account is linked, before the connection goes back to the coding
     tool. The buttons post to /oauth/github/continue (the one handler of these pages; the name is historical)."""
     name = escape(platforms.label(platform))
@@ -643,6 +676,7 @@ def _account_page(platform: str, login: str, state: str, csrf: str) -> str:
     who = escape(login)
     body = f"""<h1>Signed in to {name} as <span class="pill">{who}</span></h1>
 <p class="lead">Peerloop will read the repositories the {name} account <strong>{who}</strong> can read, read-only.</p>
+{_facts(pending, platform, login)}
 {pages.alert("warn", f"Is <strong>{who}</strong> the account that owns the repositories you want to review? "
                      f"If you did not sign out of {name} in the previous step, this may still be your old account. "
                      "Peerloop links this one account to your coding tool.")}
@@ -657,7 +691,8 @@ def _account_page(platform: str, login: str, state: str, csrf: str) -> str:
     return pages.page(f"Signed in to {name}", body)
 
 
-def _switch_page(platform: str, state: str, csrf: str, post_to: str, go_action: str) -> str:
+def _switch_page(platform: str, state: str, csrf: str, post_to: str, go_action: str,
+                 pending: dict | None = None, login: str | None = None) -> str:
     """GitLab and Bitbucket have no 'sign in again' option, and GitHub offers its account chooser only when several accounts are
     signed in, so using another account needs the user to sign out of (or sign in to) the code host in a new tab first. One page: the link to do that, then the Continue button (`go_action`). The page cannot
     know what happened in the other tab (another origin), so Continue is the same button whatever the user did; the page that
@@ -687,6 +722,7 @@ def _switch_page(platform: str, state: str, csrf: str, post_to: str, go_action: 
             f"{label}</a></div>" if signout else "")
     body = f"""<h1>Use another {name} account</h1>
 <p class="lead">{lead}</p>
+{_facts(pending, platform, login)}
 <h2>1. Switch the account on {name}</h2>
 <p>{how}</p>
 {link}
@@ -765,7 +801,7 @@ async def _callback(request: Request, platform: str):
             csrf = security.new_token()
             activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
                           outcome="shown_repositories")
-            page = HTMLResponse(_repositories_page(installations, state, csrf, login), headers=PAGE_HEADERS)
+            page = HTMLResponse(_repositories_page(installations, state, csrf, login, pending=pending), headers=PAGE_HEADERS)
             page.set_cookie(CSRF_COOKIE, csrf, max_age=lifetimes.signin_seconds(), **_cookie_options())
             return page
         if platform != platforms.GITHUB:
@@ -774,7 +810,7 @@ async def _callback(request: Request, platform: str):
             csrf = security.new_token()
             activity.emit("signin_callback", platform=platform, client=pending.get("client_id"), user=activity.who(subject),
                           outcome="shown_account")
-            page = HTMLResponse(_account_page(platform, login, state, csrf), headers=PAGE_HEADERS)
+            page = HTMLResponse(_account_page(platform, login, state, csrf, pending), headers=PAGE_HEADERS)
             page.set_cookie(CSRF_COOKIE, csrf, max_age=lifetimes.signin_seconds(), **_cookie_options())
             return page
         response = RedirectResponse(OAUTH.complete_github_authorization(pending, subject))
@@ -861,7 +897,8 @@ def _consent_page(pending: dict, state: str, csrf: str, only: str | None = None,
     body = f"""<h1>Connect {host} to Peerloop</h1>
 <p class="lead"><strong>{name}</strong> asks to read your repositories through Peerloop.</p>
 {notice}<dl class="facts">
-<div><dt>Requested by</dt><dd>{name}</dd></div>
+<div><dt>Coding tool</dt><dd>{name}</dd></div>
+<div><dt>{host} account</dt><dd>The account signed in to {host} in this browser (named after you sign in)</dd></div>
 <div><dt>Access</dt><dd><code>{access}</code></dd></div>
 <div><dt>Result sent to</dt><dd><code>{redirect}</code></dd></div>
 </dl>
@@ -949,9 +986,9 @@ async def consent_submit(request: Request):
         return _notice("Unknown choice, or that platform is not set up on this service.", 400)
     if action in {"switch_gitlab", "switch_bitbucket"} and platforms.configured(action.split("_", 1)[1]):
         other = action.split("_", 1)[1]  # no redirect yet: the switch page first (the CSRF cookie stays valid)
-        return HTMLResponse(_switch_page(other, state, csrf, f"/oauth/{page}/consent", f"go_{other}"), headers=PAGE_HEADERS)
+        return HTMLResponse(_switch_page(other, state, csrf, f"/oauth/{page}/consent", f"go_{other}", pending), headers=PAGE_HEADERS)
     if action == "switch" and platforms.configured(platforms.GITHUB):  # GitHub too: the one-page switch first
-        return HTMLResponse(_switch_page(platforms.GITHUB, state, csrf, f"/oauth/{page}/consent", "go_github"), headers=PAGE_HEADERS)
+        return HTMLResponse(_switch_page(platforms.GITHUB, state, csrf, f"/oauth/{page}/consent", "go_github", pending), headers=PAGE_HEADERS)
     if action == "deny":
         STORE.pop_pending(state, int(time.time()))
         target = OAUTH.complete_github_authorization_error(pending, "access_denied")
@@ -1016,7 +1053,9 @@ async def github_continue(request: Request):
         if action in {"switch", "switch_go"}:
             if action == "switch":  # every platform: the one-page switch first
                 activity.emit("github_continue", client=pending.get("client_id"), platform=platform, outcome="switch_page")
-                return HTMLResponse(_switch_page(platform, state, csrf, "/oauth/github/continue", "switch_go"), headers=PAGE_HEADERS)
+                linked = await asyncio.to_thread(STORE.get_github_connection, str(pending["subject"]))  # who is linked right now
+                return HTMLResponse(_switch_page(platform, state, csrf, "/oauth/github/continue", "switch_go", pending,
+                                                 linked["login"] if linked else None), headers=PAGE_HEADERS)
             activity.emit("github_continue", client=pending.get("client_id"), platform=platform, outcome="switch_account")
             target = (OAUTH.github_authorize_url(state, switch=True) if platform == platforms.GITHUB
                       else platforms.authorize_url(platform, state, f"{PUBLIC_URL}/oauth/{platform}/callback", switch=True))
@@ -1032,7 +1071,7 @@ async def github_continue(request: Request):
         check = await _check_repository(connection["access_token"], typed) if typed else None
         activity.emit("github_continue", client=pending.get("client_id"), outcome="refreshed",
                       checked=None if check is None else check["ok"])
-        return HTMLResponse(_repositories_page(installations, state, csrf, connection["login"], check), headers=PAGE_HEADERS)
+        return HTMLResponse(_repositories_page(installations, state, csrf, connection["login"], check, pending), headers=PAGE_HEADERS)
     pending = STORE.pop_pending(state, now) if state else None
     if not pending or not pending.get("subject") or action not in {"continue", "deny"}:
         activity.emit("github_continue", logging.WARNING, outcome="expired_or_unknown_state")

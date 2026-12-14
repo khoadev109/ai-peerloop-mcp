@@ -80,6 +80,36 @@ class ToolLogTests(unittest.IsolatedAsyncioTestCase):
                 await server.mcp.call_tool("get_repository", {"owner": "o", "repo": "r"})
         self.assertTrue(any("outcome=platform_error" in line and line.startswith("WARNING") for line in logs.output))
 
+    async def test_a_github_404_on_another_accounts_repository_tells_the_user_to_switch_account(self):
+        self.use(lambda request: httpx.Response(404, json={"message": "Not Found"}))
+        with mock.patch.object(server, "STORE") as store, \
+                mock.patch.object(server.OAUTH, "github_install_link", return_value="https://github.com/apps/x/installations/new"):
+            store.get_github_connection.return_value = {"login": "account-a"}
+            with self.assertRaises(ToolError) as caught:
+                await server.mcp.call_tool("get_repository", {"owner": "account-b", "repo": "r"})
+        text = str(caught.exception)
+        for part in ("'account-a'", "'account-b'", "`disconnect`", "Use a different account", "installations/new"):
+            self.assertIn(part, text)
+
+    async def test_a_github_404_on_the_linked_accounts_own_repository_keeps_the_install_hint(self):
+        self.use(lambda request: httpx.Response(404, json={"message": "Not Found"}))
+        with mock.patch.object(server, "STORE") as store, \
+                mock.patch.object(server.OAUTH, "github_install_link", return_value="https://github.com/apps/x/installations/new"):
+            store.get_github_connection.return_value = {"login": "Account-A"}
+            with self.assertRaises(ToolError) as caught:
+                await server.mcp.call_tool("get_repository", {"owner": "account-a", "repo": "r"})
+        text = str(caught.exception)
+        self.assertIn("probably not installed on its owner", text)
+        self.assertNotIn("Use a different account", text)
+
+    async def test_a_platform_error_names_the_account_it_was_made_with(self):
+        self.use(lambda request: httpx.Response(404, json={"message": "Not Found"}))
+        with mock.patch.object(server, "STORE") as store:
+            store.get_github_connection.return_value = {"login": "account-a"}
+            with self.assertRaises(ToolError) as caught:
+                await server.mcp.call_tool("get_repository", {"owner": "o", "repo": "r"})
+        self.assertIn("(account account-a)", str(caught.exception))
+
     async def test_an_input_error_is_logged_as_input_error(self):
         with self.assertLogs("peerloop", "INFO") as logs:
             with self.assertRaises(ToolError):
@@ -186,3 +216,29 @@ class RequestLogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoginPageIdentityTests(unittest.TestCase):
+    """Every page of the sign-in names the coding tool that opened the link and the code host account (or says which one it will be)."""
+
+    pending = {"client_name": "Codex <b>", "redirect_uri": "http://127.0.0.1:5/callback", "client_id": "c"}
+
+    def test_the_consent_page_names_the_tool_and_says_where_the_account_comes_from(self):
+        page = server._consent_page(self.pending, "s", "c", "github")
+        self.assertIn("Codex &lt;b&gt;", page)
+        self.assertNotIn("Codex <b>", page)
+        self.assertIn("GitHub account", page)
+        self.assertIn("named after you sign in", page)
+
+    def test_the_pages_after_the_sign_in_name_the_tool_and_the_account(self):
+        pages = (server._account_page("gitlab", "acc-b", "s", "c", self.pending),
+                 server._repositories_page([], "s", "c", "acc-b", pending=self.pending),
+                 server._switch_page("github", "s", "c", "/x", "go", self.pending, "acc-b"))
+        for page in pages:
+            self.assertIn("Codex &lt;b&gt;", page)
+            self.assertIn("acc-b", page)
+
+    def test_the_switch_page_before_the_sign_in_says_the_account_is_not_known_yet(self):
+        page = server._switch_page("bitbucket", "s", "c", "/x", "go", self.pending)
+        self.assertIn("Codex &lt;b&gt;", page)
+        self.assertIn("named after you sign in", page)
