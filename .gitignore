@@ -46,3 +46,7 @@ desktop.ini
 
 # local AI-tool settings (per-machine)
 .claude/settings.local.json
+
+# npm pack output
+*.tgz
+node_modules/

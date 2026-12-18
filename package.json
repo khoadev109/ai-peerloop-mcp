@@ -1,0 +1,29 @@
+{
+  "name": "peerloop-mcp",
+  "version": "0.1.0",
+  "description": "One MCP server for read-only code review on GitHub, GitLab and Bitbucket Cloud. Powers the Peerloop skill on Agensi. No per-platform plugin needed.",
+  "keywords": ["mcp", "model-context-protocol", "github", "gitlab", "bitbucket", "code-review", "pull-request", "oauth", "peerloop", "agensi", "claude-code", "cursor"],
+  "homepage": "https://www.agensi.io/skills/peerloop-peer-review-between-ai-coding-tools",
+  "repository": { "type": "git", "url": "git+https://github.com/khoadev109/ai-peerloop-mcp.git" },
+  "bugs": { "url": "https://github.com/khoadev109/ai-peerloop-mcp/issues" },
+  "license": "MIT",
+  "bin": {
+    "peerloop-mcp": "bin/peerloop-mcp.js",
+    "peerloop-github-mcp": "bin/peerloop-mcp.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "!**/__pycache__/",
+    "!**/*.pyc",
+    "docs/REFERENCE.md",
+    "pyproject.toml",
+    "uv.lock",
+    ".env.example",
+    "README.md",
+    "DEPLOYMENT.md",
+    "LICENSE"
+  ],
+  "engines": { "node": ">=18" },
+  "publishConfig": { "access": "public" }
+}
